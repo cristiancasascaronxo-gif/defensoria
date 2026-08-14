@@ -357,23 +357,58 @@ const GAS_URL = "https://script.google.com/macros/s/AKfycbzOAhdfa0uygpJHXo19a55g
 // ─────────────────────────────────────────────────────────
 // API CLIENT
 // ─────────────────────────────────────────────────────────
+// PATRONUS6 — la conexion de la Defensoria se corta seguido y el proxy tarda.
+// Antes fetch no tenia timeout: una peticion podia quedar colgada para siempre.
+// Ahora corta a los 30s y reintenta, pero SOLO las lecturas: reintentar una
+// escritura duplicaria el caso.
+const NET_TIMEOUT_MS = 30000;
+const NET_REINTENTOS = 3;
+const ACCIONES_LECTURA = ["getAll", "getConfig", "calGetEvents", "health"];
+const dormir = ms => new Promise(r => setTimeout(r, ms));
 const api = {
+  async fetchConTimeout(body) {
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const corte = ctrl ? setTimeout(() => ctrl.abort(), NET_TIMEOUT_MS) : null;
+    try {
+      const res = await fetch(GAS_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "text/plain"
+        },
+        body: JSON.stringify(body),
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (!res.ok) throw new Error("El servidor respondió " + res.status);
+      const json = await res.json();
+      if (json && json.error) throw new Error(json.error);
+      return json;
+    } finally {
+      if (corte) clearTimeout(corte);
+    }
+  },
   async call(action, entity, payload = {}) {
     const body = {
       action,
       entity,
       ...payload
     };
-    const res = await fetch(GAS_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "text/plain"
-      },
-      body: JSON.stringify(body)
-    });
-    const json = await res.json();
-    if (json.error) throw new Error(json.error);
-    return json;
+    const puedeReintentar = ACCIONES_LECTURA.includes(action);
+    const intentos = puedeReintentar ? NET_REINTENTOS : 1;
+    let ultimo = null;
+    for (let i = 0; i < intentos; i++) {
+      try {
+        return await api.fetchConTimeout(body);
+      } catch (e) {
+        ultimo = e;
+        const abortada = e && (e.name === "AbortError" || String(e.message).includes("aborted"));
+        // Un error del propio Apps Script no se arregla reintentando
+        const esDeRed = abortada || !e || /fetch|network|Failed|servidor respondió 5/i.test(String(e.message));
+        if (!esDeRed || i === intentos - 1) break;
+        await dormir(1000 * Math.pow(2, i)); // 1s, 2s
+      }
+    }
+    const msg = ultimo && (ultimo.name === "AbortError" || String(ultimo.message).includes("aborted")) ? "La conexión tardó demasiado (más de 30 segundos)" : ultimo ? ultimo.message : "Error de conexión";
+    throw new Error(msg);
   },
   getAll: entity => api.call("getAll", entity),
   create: (entity, data) => api.call("create", entity, {
@@ -404,6 +439,49 @@ const api = {
     clave,
     valor
   })
+};
+
+// ─────────────────────────────────────────────────────────
+// CACHE LOCAL (PATRONUS6)
+// Guarda la ultima copia buena de cada entidad. Si el Sheet no responde se
+// muestra esa, avisando que esta vieja, en lugar de mostrar cero casos.
+// Nunca se escribe al Sheet desde el cache: es solo para mirar.
+// ─────────────────────────────────────────────────────────
+const CACHE_PREFIJO = "defensoria_cache_";
+const guardarCache = (entity, datos) => {
+  try {
+    localStorage.setItem(CACHE_PREFIJO + entity, JSON.stringify({
+      ts: Date.now(),
+      datos
+    }));
+  } catch (e) {/* sin espacio o modo privado: no es grave */}
+};
+const leerCache = entity => {
+  try {
+    const raw = localStorage.getItem(CACHE_PREFIJO + entity);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (!obj || !Array.isArray(obj.datos)) return null;
+    return obj;
+  } catch (e) {
+    return null;
+  }
+};
+const fechaCache = ts => {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const hoyISO = new Date().toISOString().split("T")[0];
+  const dISO = new Date(ts - d.getTimezoneOffset() * 60000).toISOString().split("T")[0];
+  const hora = d.toLocaleTimeString("es-AR", {
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+  if (dISO === hoyISO) return "hoy " + hora;
+  return d.toLocaleDateString("es-AR", {
+    weekday: "long",
+    day: "numeric",
+    month: "long"
+  }) + " " + hora;
 };
 
 // ─────────────────────────────────────────────────────────
@@ -460,21 +538,75 @@ const cercaDe = (texto, query) => {
 };
 
 // ── DIAS HABILES Y COMPUTO DE PLAZOS ──────────────────────
-// Feria judicial: enero completo + primera quincena de julio (aprox)
-const esFeriaJudicial = fechaISO => {
+// PATRONUS5: la feria judicial dejo de estar hardcodeada. Antes el codigo
+// asumia "enero completo + del 1 al 15 de julio", y la feria real de 2026 fue
+// del 6 al 17 de julio: contaba como habiles el 16 y 17, y descontaba de mas
+// el 1, 2 y 3. Ahora feria y feriados son filas de la hoja DiasInhabiles.
+//
+// Cada fila es un dia suelto (fechaHasta vacia) o un rango inclusivo
+// (fecha .. fechaHasta). tipo: "feria" | "feriado" | "dia".
+
+const INH_TIPOS = {
+  feria: {
+    label: "Feria judicial",
+    color: "#8e44ad"
+  },
+  feriado: {
+    label: "Feriado",
+    color: "#c0392b"
+  },
+  dia: {
+    label: "Inhábil",
+    color: "#e67e22"
+  }
+};
+const inhTipo = t => INH_TIPOS[t] || INH_TIPOS.dia;
+const soloFecha = v => String(v || "").slice(0, 10);
+const inhabilCubre = (i, fechaISO) => {
+  const desde = soloFecha(i.fecha);
+  if (!desde) return false;
+  const hasta = soloFecha(i.fechaHasta) || desde;
+  return fechaISO >= desde && fechaISO <= hasta;
+};
+
+// Fila que vuelve inhabil a la fecha. En solapamiento gana la feria: es la
+// etiqueta que corresponde mostrar en el detalle del computo.
+const inhabilDe = (fechaISO, inhabiles) => {
+  const cand = (inhabiles || []).filter(i => inhabilCubre(i, fechaISO));
+  if (!cand.length) return null;
+  return cand.find(i => i.tipo === "feria") || cand[0];
+};
+const esFinDeSemana = fechaISO => {
   const [y, m, d] = fechaISO.split("-").map(Number);
-  if (m === 1) return true;
-  if (m === 7 && d <= 15) return true;
-  return false;
+  const dow = new Date(y, m - 1, d).getDay();
+  return dow === 0 || dow === 6;
 };
 const esHabil = (fechaISO, inhabiles) => {
+  if (esFinDeSemana(fechaISO)) return false;
+  return !inhabilDe(fechaISO, inhabiles);
+};
+
+// Nombre del dia para el detalle del computo ("martes 4")
+const DIAS_SEM = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
+const MESES_AR = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+const diaNombre = fechaISO => {
   const [y, m, d] = fechaISO.split("-").map(Number);
-  const dt = new Date(y, m - 1, d);
-  const dow = dt.getDay();
-  if (dow === 0 || dow === 6) return false; // domingo / sabado
-  if (esFeriaJudicial(fechaISO)) return false;
-  if ((inhabiles || []).some(i => i.fecha === fechaISO)) return false;
-  return true;
+  return DIAS_SEM[new Date(y, m - 1, d).getDay()] + " " + d;
+};
+const diaNombreLargo = fechaISO => {
+  const [y, m, d] = fechaISO.split("-").map(Number);
+  return DIAS_SEM[new Date(y, m - 1, d).getDay()] + " " + d + " de " + MESES_AR[m - 1];
+};
+const rangoTexto = i => {
+  const desde = soloFecha(i.fecha);
+  const hasta = soloFecha(i.fechaHasta);
+  if (!hasta || hasta === desde) return fd(desde);
+  const [, m1] = desde.split("-").map(Number);
+  const [, m2] = hasta.split("-").map(Number);
+  const d1 = Number(desde.split("-")[2]),
+    d2 = Number(hasta.split("-")[2]);
+  if (m1 === m2) return "del " + d1 + " al " + d2 + " de " + MESES_AR[m1 - 1];
+  return "del " + d1 + " de " + MESES_AR[m1 - 1] + " al " + d2 + " de " + MESES_AR[m2 - 1];
 };
 const sumarDias = (fechaISO, n) => {
   const [y, m, d] = fechaISO.split("-").map(Number);
@@ -504,6 +636,196 @@ const calcularVencimiento = (fechaNotifISO, dias, inhabiles) => {
   // El vencimiento efectivo es el habil siguiente al ultimo dia del plazo
   return proximoHabil(sumarDias(cursor, 1), inhabiles);
 };
+
+// ── DETALLE DEL COMPUTO (PATRONUS5) ───────────────────────
+// Devuelve el paso a paso del calculo para mostrarlo al cargar el plazo.
+// Es la defensa mas efectiva contra un feriado faltante: se ve a ojo si colo
+// un dia que no correspondia.
+const detalleComputo = (fechaNotifISO, dias, inhabiles) => {
+  if (!fechaNotifISO || !dias) return null;
+  const n = parseInt(dias);
+  if (isNaN(n) || n < 1) return null;
+  const saltados = []; // dias no computados, con su motivo
+  const contados = []; // dias del plazo
+
+  // Un rango (feria) se anota una sola vez y se traga los sabados y domingos
+  // que caen adentro. Los fines de semana sueltos se agrupan de a pares.
+  const rangosVistos = {};
+  const anotarSalto = fechaISO => {
+    const inh = inhabilDe(fechaISO, inhabiles);
+    const esRango = inh && soloFecha(inh.fechaHasta) && soloFecha(inh.fechaHasta) !== soloFecha(inh.fecha);
+    if (esRango) {
+      const key = inh.id || soloFecha(inh.fecha) + "|" + soloFecha(inh.fechaHasta);
+      if (rangosVistos[key]) return;
+      rangosVistos[key] = true;
+      saltados.push({
+        clase: "rango",
+        key: key,
+        desde: fechaISO,
+        tipo: inh.tipo || "dia",
+        texto: "No cuenta " + rangoTexto(inh) + " — " + (inh.motivo || inhTipo(inh.tipo).label) + "."
+      });
+      return;
+    }
+    if (esFinDeSemana(fechaISO)) {
+      const ult = saltados[saltados.length - 1];
+      if (ult && ult.clase === "finde" && sumarDias(ult.hasta, 1) === fechaISO) {
+        ult.hasta = fechaISO;
+        ult.texto = "No cuenta el " + diaNombre(ult.desde) + " ni el " + diaNombre(ult.hasta) + ".";
+        return;
+      }
+      saltados.push({
+        clase: "finde",
+        desde: fechaISO,
+        hasta: fechaISO,
+        texto: "No cuenta el " + diaNombre(fechaISO) + "."
+      });
+      return;
+    }
+    if (!inh) return;
+    saltados.push({
+      clase: "dia",
+      desde: fechaISO,
+      tipo: inh.tipo || "dia",
+      texto: "No cuenta el " + diaNombre(fechaISO) + " — " + (inh.motivo || inhTipo(inh.tipo).label) + "."
+    });
+  };
+
+  // Avanza hasta el proximo habil anotando lo que va salteando
+  const avanzar = desdeISO => {
+    let f = desdeISO,
+      guard = 0;
+    while (!esHabil(f, inhabiles) && guard < 400) {
+      anotarSalto(f);
+      f = sumarDias(f, 1);
+      guard++;
+    }
+    return f;
+  };
+  let cursor = avanzar(sumarDias(fechaNotifISO, 1));
+  const inicio = cursor;
+  contados.push(cursor);
+  for (let i = 1; i < n; i++) {
+    cursor = avanzar(sumarDias(cursor, 1));
+    contados.push(cursor);
+  }
+  const vencimiento = avanzar(sumarDias(cursor, 1));
+  return {
+    inicio,
+    contados,
+    saltados,
+    vencimiento
+  };
+};
+
+// ── FERIADOS Y FERIA JUDICIAL PRECARGABLES (PATRONUS5) ────
+// Ningun feriado es inmutable en este sistema: todos se pueden mover y
+// borrar, porque en Argentina se corren por decreto.
+
+const iso = (y, m, d) => y + "-" + String(m).padStart(2, "0") + "-" + String(d).padStart(2, "0");
+
+// Domingo de Pascua (algoritmo de Meeus/Jones/Butcher)
+const domingoPascua = y => {
+  const a = y % 19,
+    b = Math.floor(y / 100),
+    c = y % 100;
+  const d = Math.floor(b / 4),
+    e = b % 4,
+    f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3),
+    h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4),
+    k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const mes = Math.floor((h + l - 7 * m + 114) / 31);
+  const dia = (h + l - 7 * m + 114) % 31 + 1;
+  return new Date(y, mes - 1, dia);
+};
+const desdePascua = (y, off) => {
+  const dt = domingoPascua(y);
+  dt.setDate(dt.getDate() + off);
+  return iso(dt.getFullYear(), dt.getMonth() + 1, dt.getDate());
+};
+
+// Ley 27.399: si el feriado trasladable cae martes o miercoles pasa al lunes
+// anterior; si cae jueves o viernes, al lunes siguiente.
+const trasladar = fechaISO => {
+  const [y, m, d] = fechaISO.split("-").map(Number);
+  const dow = new Date(y, m - 1, d).getDay();
+  if (dow === 2 || dow === 3) return sumarDias(fechaISO, dow === 2 ? -1 : -2);
+  if (dow === 4 || dow === 5) return sumarDias(fechaISO, dow === 4 ? 4 : 3);
+  return fechaISO;
+};
+
+// Dias no laborables con fines turisticos: los fija el Ejecutivo por decreto
+// ano a ano, no hay regla que permita calcularlos. Solo los conocidos.
+const PUENTES_CONOCIDOS = {
+  2026: [{
+    fecha: "2026-03-23",
+    motivo: "Día no laborable turístico"
+  }, {
+    fecha: "2026-07-10",
+    motivo: "Día no laborable turístico"
+  }, {
+    fecha: "2026-12-07",
+    motivo: "Día no laborable turístico"
+  }]
+};
+
+// Feria judicial de invierno: la fija el TSJ cada ano. Solo las conocidas.
+const FERIA_INVIERNO_CONOCIDA = {
+  2026: {
+    fecha: "2026-07-06",
+    fechaHasta: "2026-07-17",
+    motivo: "Feria judicial de julio"
+  }
+};
+const feriadosDeAnio = y => {
+  const fijos = [[1, 1, "Año Nuevo"], [3, 24, "Día de la Memoria por la Verdad y la Justicia"], [4, 2, "Día del Veterano y de los Caídos en Malvinas"], [5, 1, "Día del Trabajador"], [5, 25, "Día de la Revolución de Mayo"], [6, 20, "Paso a la Inmortalidad del Gral. Belgrano"], [7, 9, "Día de la Independencia"], [12, 8, "Inmaculada Concepción de María"], [12, 25, "Navidad"]].map(([m, d, motivo]) => ({
+    fecha: iso(y, m, d),
+    motivo
+  }));
+  const moviles = [{
+    fecha: desdePascua(y, -48),
+    motivo: "Carnaval"
+  }, {
+    fecha: desdePascua(y, -47),
+    motivo: "Carnaval"
+  }, {
+    fecha: desdePascua(y, -2),
+    motivo: "Viernes Santo"
+  }];
+  const trasladables = [[6, 17, "Paso a la Inmortalidad del Gral. Güemes"], [8, 17, "Paso a la Inmortalidad del Gral. San Martín"], [10, 12, "Día del Respeto a la Diversidad Cultural"], [11, 20, "Día de la Soberanía Nacional"]].map(([m, d, motivo]) => ({
+    fecha: trasladar(iso(y, m, d)),
+    motivo
+  }));
+  const puentes = PUENTES_CONOCIDOS[y] || [];
+  return fijos.concat(moviles, trasladables, puentes).map(x => ({
+    ...x,
+    fechaHasta: "",
+    tipo: "feriado"
+  })).sort((a, b) => a.fecha.localeCompare(b.fecha));
+};
+
+// Feria judicial del ano: enero completo siempre, mas la de invierno si se
+// conoce. La de invierno cambia todos los anos y la fija el TSJ.
+const feriasDeAnio = y => {
+  const out = [{
+    fecha: iso(y, 1, 1),
+    fechaHasta: iso(y, 1, 31),
+    motivo: "Feria judicial de enero",
+    tipo: "feria"
+  }];
+  const inv = FERIA_INVIERNO_CONOCIDA[y];
+  if (inv) out.push({
+    ...inv,
+    tipo: "feria"
+  });
+  return out;
+};
+const hayPuentes = y => !!PUENTES_CONOCIDOS[y];
+const hayFeriaInvierno = y => !!FERIA_INVIERNO_CONOCIDA[y];
 
 // Semaforo de urgencia
 const estadoPlazo = vencISO => {
@@ -625,16 +947,16 @@ const TIPOS_CAUSA = [{
     id: "tc_respparental",
     label: "#RespParental",
     color: "#c0392b"
+  }, {
+    id: "tc_homologacion",
+    label: "#Homologación",
+    color: "#c0392b"
   }]
 }, {
   grupo: "Capacidad",
   items: [{
     id: "tc_limitcap",
     label: "#LimitCapacidad",
-    color: "#8e44ad"
-  }, {
-    id: "tc_curatela",
-    label: "#Curatela",
     color: "#8e44ad"
   }]
 }, {
@@ -654,6 +976,13 @@ const TIPOS_CAUSA = [{
     id: "tc_desalojo",
     label: "#Desalojo",
     color: "#e67e22"
+  }]
+}, {
+  grupo: "Sucesorio",
+  items: [{
+    id: "tc_declaratoria",
+    label: "#Declaratoria",
+    color: "#7f8c8d"
   }]
 }, {
   grupo: "Otros",
@@ -693,8 +1022,8 @@ const MAPA_TIPOS = {
   "limitacion a la capacidad": ["tc_limitcap"],
   "limitacion de la capacidad": ["tc_limitcap"],
   "capacidad": ["tc_limitcap"],
-  "curatela": ["tc_curatela"],
-  "apoyos": ["tc_curatela"],
+  "curatela": ["tc_limitcap"],
+  "apoyos": ["tc_limitcap"],
   "inscripcion tardia de nacimiento": ["tc_inscnac"],
   "inscripcion tardia": ["tc_inscnac"],
   "rectificacion de partida": ["tc_rectpartida"],
@@ -703,7 +1032,12 @@ const MAPA_TIPOS = {
   "beneficio de litigar sin gastos": ["tc_blsg"],
   "beneficio de litigar": ["tc_blsg"],
   "amparo de salud": ["tc_amparosalud"],
-  "amparo": ["tc_amparosalud"]
+  "amparo": ["tc_amparosalud"],
+  "homologacion": ["tc_homologacion"],
+  "homologacion de acuerdo": ["tc_homologacion"],
+  "homologacion de convenio": ["tc_homologacion"],
+  "declaratoria de herederos": ["tc_declaratoria"],
+  "declaratoria": ["tc_declaratoria"]
 };
 
 // Convierte "ALIMENTOS – REGIMEN COMUNICACIONAL" en [tc_alimentos, tc_regcom]
@@ -5049,6 +5383,343 @@ function VideollamadasView({
 // ─────────────────────────────────────────────────────────
 // CALENDARIO VIEW (Google Calendar)
 // ─────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────
+// DIAS INHABILES — panel reutilizable (PATRONUS5)
+// Es el mismo dato con tres accesos: calendario, patrocinio y Configuracion.
+// ─────────────────────────────────────────────────────────
+function DiasInhabilesPanel({
+  data,
+  reload
+}) {
+  const {
+    toast
+  } = useApp();
+  const [modo, setModo] = useState("dia");
+  const [desde, setDesde] = useState("");
+  const [hasta, setHasta] = useState("");
+  const [motivo, setMotivo] = useState("");
+  const [tipo, setTipo] = useState("feriado");
+  const [busy, setBusy] = useState(false);
+  const anioActual = new Date().getFullYear();
+  const [anio, setAnio] = useState(anioActual);
+  const inhabiles = [...(data.inhabiles || [])].sort((a, b) => soloFecha(a.fecha).localeCompare(soloFecha(b.fecha)));
+  const delAnio = y => inhabiles.filter(i => soloFecha(i.fecha).slice(0, 4) === String(y));
+  const tieneFeriados = y => delAnio(y).some(i => i.tipo === "feriado");
+  const tieneFeria = y => delAnio(y).some(i => i.tipo === "feria");
+  const yaExiste = f => inhabiles.some(i => soloFecha(i.fecha) === soloFecha(f.fecha) && soloFecha(i.fechaHasta) === soloFecha(f.fechaHasta));
+  const agregar = async () => {
+    if (!desde) {
+      toast("Elegí una fecha", "warn");
+      return;
+    }
+    if (modo === "rango" && !hasta) {
+      toast("Elegí la fecha de fin del rango", "warn");
+      return;
+    }
+    if (modo === "rango" && hasta < desde) {
+      toast("El rango termina antes de empezar", "warn");
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.create("inhabiles", {
+        fecha: desde,
+        fechaHasta: modo === "rango" ? hasta : "",
+        motivo: motivo.trim() || inhTipo(tipo).label,
+        tipo: tipo
+      });
+      setDesde("");
+      setHasta("");
+      setMotivo("");
+      await reload("inhabiles");
+      toast(modo === "rango" ? "Rango agregado" : "Día inhábil agregado");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+    setBusy(false);
+  };
+  const borrar = async i => {
+    const que = soloFecha(i.fechaHasta) && soloFecha(i.fechaHasta) !== soloFecha(i.fecha) ? "el rango " + rangoTexto(i) : "el " + fd(i.fecha);
+    if (!confirm("¿Borrar " + que + (i.motivo ? " (" + i.motivo + ")" : "") + "?")) return;
+    try {
+      await api.delete("inhabiles", i.id);
+      await reload("inhabiles");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  const cargarLote = async (items, etiqueta) => {
+    const nuevos = items.filter(x => !yaExiste(x));
+    if (!nuevos.length) {
+      toast("Ya estaban cargados todos", "warn");
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.batchCreate("inhabiles", nuevos);
+      await reload("inhabiles");
+      toast(nuevos.length + " " + etiqueta + " cargados");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+    setBusy(false);
+  };
+  const lbl = {
+    fontSize: 10,
+    fontFamily: "DM Mono, monospace",
+    textTransform: "uppercase",
+    letterSpacing: "0.07em",
+    color: "var(--muted)",
+    marginBottom: 4,
+    display: "block"
+  };
+  const inp = {
+    background: "var(--input-bg)",
+    border: "1.5px solid var(--border)",
+    borderRadius: 8,
+    padding: "7px 11px",
+    fontSize: 13,
+    color: "var(--text)",
+    outline: "none"
+  };
+  return /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "var(--muted)",
+      lineHeight: 1.6,
+      marginBottom: 12
+    }
+  }, "Sábados y domingos se descuentan solos. Todo lo demás — feriados, feria judicial, asuetos y paros — sale de esta tabla. Ningún feriado es fijo: todos se pueden mover y borrar.", /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("a", {
+    href: "https://www.justiciacordoba.gob.ar/justiciacordoba/servicios/DiasInhabiles.aspx",
+    target: "_blank",
+    rel: "noopener noreferrer",
+    style: {
+      color: "var(--gold)"
+    }
+  }, "Consultar el listado oficial del TSJ →")), !tieneFeriados(anioActual) && /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: "11px 14px",
+      background: "rgba(230,126,34,0.12)",
+      border: "1.5px solid #e67e22",
+      borderRadius: 9,
+      fontSize: 12,
+      color: "var(--text)",
+      lineHeight: 1.6,
+      marginBottom: 12
+    }
+  }, /*#__PURE__*/React.createElement("b", null, anioActual, " todavía no tiene feriados cargados."), " Sin ellos el cómputo de plazos cuenta como hábiles días que no lo son."), /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: "12px 14px",
+      background: "var(--surface2)",
+      borderRadius: 9,
+      marginBottom: 14
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 8,
+      alignItems: "center",
+      flexWrap: "wrap",
+      marginBottom: 8
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 12,
+      color: "var(--muted)"
+    }
+  }, "Precargar el año"), /*#__PURE__*/React.createElement("input", {
+    type: "number",
+    value: anio,
+    onChange: e => setAnio(Number(e.target.value)),
+    style: {
+      ...inp,
+      width: 90,
+      fontFamily: "DM Mono, monospace"
+    }
+  }), /*#__PURE__*/React.createElement(Btn, {
+    small: true,
+    variant: "ghost",
+    disabled: busy,
+    onClick: () => cargarLote(feriadosDeAnio(anio), "feriados de " + anio)
+  }, "Cargar feriados de ", anio), /*#__PURE__*/React.createElement(Btn, {
+    small: true,
+    variant: "ghost",
+    disabled: busy,
+    onClick: () => cargarLote(feriasDeAnio(anio), "bloques de feria de " + anio)
+  }, "Cargar feria judicial de ", anio)), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: "var(--muted)",
+      lineHeight: 1.6
+    }
+  }, tieneFeriados(anio) ? "✓ " + anio + " ya tiene feriados cargados. " : "", tieneFeria(anio) ? "✓ Feria cargada. " : "", !hayPuentes(anio) && /*#__PURE__*/React.createElement("span", {
+    style: {
+      color: "#e67e22"
+    }
+  }, "Los días no laborables turísticos de ", anio, " los fija el Ejecutivo por decreto y hay que cargarlos a mano. "), !hayFeriaInvierno(anio) && /*#__PURE__*/React.createElement("span", {
+    style: {
+      color: "#e67e22"
+    }
+  }, "La feria de invierno de ", anio, " la fija el TSJ: cargala como rango cuando salga."))), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 6,
+      marginBottom: 10
+    }
+  }, [["dia", "Día suelto"], ["rango", "Rango (feria)"]].map(([v, l]) => /*#__PURE__*/React.createElement("button", {
+    key: v,
+    onClick: () => setModo(v),
+    style: {
+      padding: "5px 12px",
+      borderRadius: 7,
+      fontSize: 12,
+      cursor: "pointer",
+      border: "1.5px solid " + (modo === v ? "var(--gold)" : "var(--border)"),
+      background: modo === v ? "rgba(212,175,55,0.12)" : "transparent",
+      color: modo === v ? "var(--gold)" : "var(--muted)",
+      fontWeight: modo === v ? 700 : 400
+    }
+  }, l))), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 8,
+      marginBottom: 12,
+      alignItems: "flex-end",
+      flexWrap: "wrap"
+    }
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+    style: lbl
+  }, modo === "rango" ? "Desde" : "Fecha"), /*#__PURE__*/React.createElement("input", {
+    type: "date",
+    value: desde,
+    onChange: e => setDesde(e.target.value),
+    style: inp
+  })), modo === "rango" && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+    style: lbl
+  }, "Hasta (inclusive)"), /*#__PURE__*/React.createElement("input", {
+    type: "date",
+    value: hasta,
+    onChange: e => setHasta(e.target.value),
+    style: inp
+  })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+    style: lbl
+  }, "Tipo"), /*#__PURE__*/React.createElement("select", {
+    value: tipo,
+    onChange: e => setTipo(e.target.value),
+    style: inp
+  }, /*#__PURE__*/React.createElement("option", {
+    value: "feriado"
+  }, "Feriado"), /*#__PURE__*/React.createElement("option", {
+    value: "feria"
+  }, "Feria judicial"), /*#__PURE__*/React.createElement("option", {
+    value: "dia"
+  }, "Asueto / paro"))), /*#__PURE__*/React.createElement("div", {
+    style: {
+      flex: 1,
+      minWidth: 160
+    }
+  }, /*#__PURE__*/React.createElement("label", {
+    style: lbl
+  }, "Motivo"), /*#__PURE__*/React.createElement("input", {
+    value: motivo,
+    onChange: e => setMotivo(e.target.value),
+    placeholder: "Feria judicial julio 2026",
+    style: {
+      ...inp,
+      width: "100%"
+    }
+  })), /*#__PURE__*/React.createElement(Btn, {
+    small: true,
+    onClick: agregar,
+    disabled: busy
+  }, "+ Agregar")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      maxHeight: 260,
+      overflowY: "auto",
+      display: "flex",
+      flexDirection: "column",
+      gap: 4
+    }
+  }, inhabiles.map(i => {
+    const ti = inhTipo(i.tipo);
+    return /*#__PURE__*/React.createElement("div", {
+      key: i.id,
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 10,
+        padding: "7px 12px",
+        background: "var(--surface2)",
+        borderRadius: 7,
+        fontSize: 12,
+        borderLeft: "3px solid " + ti.color
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontFamily: "DM Mono, monospace",
+        color: "var(--text)",
+        fontWeight: 600,
+        minWidth: 150
+      }
+    }, rangoTexto(i)), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 10,
+        fontFamily: "DM Mono, monospace",
+        padding: "1px 6px",
+        borderRadius: 4,
+        border: "1px solid " + ti.color,
+        color: ti.color,
+        flexShrink: 0
+      }
+    }, ti.label), /*#__PURE__*/React.createElement("span", {
+      style: {
+        flex: 1,
+        color: "var(--muted)"
+      }
+    }, i.motivo), /*#__PURE__*/React.createElement("button", {
+      onClick: () => borrar(i),
+      style: {
+        background: "none",
+        border: "none",
+        color: "#e74c3c",
+        cursor: "pointer",
+        fontSize: 14
+      }
+    }, "✕"));
+  }), !inhabiles.length && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "var(--muted)",
+      padding: 10,
+      textAlign: "center"
+    }
+  }, "Ningún día inhábil cargado todavía")));
+}
+function DiasInhabilesModal({
+  open,
+  onClose,
+  data,
+  reload
+}) {
+  return /*#__PURE__*/React.createElement(Modal, {
+    open: open,
+    onClose: onClose,
+    title: "Días inhábiles y feria judicial",
+    wide: true
+  }, /*#__PURE__*/React.createElement(DiasInhabilesPanel, {
+    data: data,
+    reload: reload
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      justifyContent: "flex-end",
+      marginTop: 18
+    }
+  }, /*#__PURE__*/React.createElement(Btn, {
+    variant: "ghost",
+    onClick: onClose
+  }, "Cerrar")));
+}
 function CalendarioView({
   data,
   reload
@@ -5060,6 +5731,7 @@ function CalendarioView({
   const [loading, setLoading] = useState(true);
   const [days, setDays] = useState(7);
   const [modalOpen, setModalOpen] = useState(false);
+  const [inhOpen, setInhOpen] = useState(false);
   const [form, setForm] = useState({});
   const [saving, setSaving] = useState(false);
   const f = (k, v) => setForm(p => ({
@@ -5161,6 +5833,9 @@ function CalendarioView({
     variant: "ghost",
     onClick: () => loadEvents()
   }, "↻ Actualizar"), /*#__PURE__*/React.createElement(Btn, {
+    variant: "ghost",
+    onClick: () => setInhOpen(true)
+  }, "Días inhábiles"), /*#__PURE__*/React.createElement(Btn, {
     onClick: () => {
       setForm({
         fecha: today()
@@ -5314,7 +5989,12 @@ function CalendarioView({
   }, "Cancelar"), /*#__PURE__*/React.createElement(Btn, {
     onClick: save,
     disabled: saving
-  }, saving ? "Creando..." : "Crear en Calendar"))));
+  }, saving ? "Creando..." : "Crear en Calendar"))), /*#__PURE__*/React.createElement(DiasInhabilesModal, {
+    open: inhOpen,
+    onClose: () => setInhOpen(false),
+    data: data,
+    reload: reload
+  }));
 }
 
 // ─────────────────────────────────────────────────────────
@@ -5806,7 +6486,8 @@ function PatrociniosView({
   cfg,
   reloadCfg,
   foco,
-  limpiarFoco
+  limpiarFoco,
+  datosIncompletos
 }) {
   const {
     toast
@@ -5824,6 +6505,9 @@ function PatrociniosView({
   const [plazoForm, setPlazoForm] = useState({});
   const [pasoOpen, setPasoOpen] = useState(null);
   const [pasoForm, setPasoForm] = useState({});
+  const [avisoOpen, setAvisoOpen] = useState(null);
+  const [avisoForm, setAvisoForm] = useState({});
+  const [inhOpen, setInhOpen] = useState(false);
   const [notaOpen, setNotaOpen] = useState(null);
   const [notaTexto, setNotaTexto] = useState("");
   const [notaFecha, setNotaFecha] = useState(today());
@@ -5843,6 +6527,10 @@ function PatrociniosView({
     [k]: v
   }));
   const sf = (k, v) => setPasoForm(p => ({
+    ...p,
+    [k]: v
+  }));
+  const af = (k, v) => setAvisoForm(p => ({
     ...p,
     [k]: v
   }));
@@ -5953,6 +6641,12 @@ function PatrociniosView({
   const openNew = () => {
     if (!miEscritorio) {
       toast("Primero indicá desde qué escritorio trabajás", "warn");
+      return;
+    }
+    // PATRONUS6 — con la lista incompleta el balance miente y el turno sale
+    // mal. Mejor frenar que asignarle el caso al escritorio equivocado.
+    if (datosIncompletos) {
+      toast("No se cargaron todos los patrocinios. Reintentá arriba antes de dar de alta un caso.", "error");
       return;
     }
     setForm({
@@ -6122,7 +6816,8 @@ function PatrociniosView({
   };
 
   // ── Plazos ──
-  const vencCalc = plazoForm.fechaNotif && plazoForm.dias ? calcularVencimiento(plazoForm.fechaNotif, plazoForm.dias, inhabiles) : null;
+  const detPlazo = plazoForm.fechaNotif && plazoForm.dias ? detalleComputo(plazoForm.fechaNotif, plazoForm.dias, inhabiles) : null;
+  const vencCalc = detPlazo ? detPlazo.vencimiento : null;
   const savePlazo = async () => {
     const p = plazoOpen;
     if (!plazoForm.descripcion || !vencCalc) {
@@ -6214,6 +6909,59 @@ function PatrociniosView({
       toast(e.message, "error");
     }
     setSaving(false);
+  };
+
+  // ── Avisos (PATRONUS5) ──
+  // Un recordatorio suelto. NO se tilda como cumplido: solo avisa y se agota
+  // al sonar. Esa es toda la diferencia con el paso a seguir.
+  const saveAviso = async () => {
+    const p = avisoOpen;
+    if (!String(avisoForm.texto || "").trim()) {
+      toast("Escribí de qué te querés acordar", "warn");
+      return;
+    }
+    if (!avisoForm.fecha) {
+      toast("Elegí la fecha del aviso", "warn");
+      return;
+    }
+    setSaving(true);
+    try {
+      const nuevo = {
+        id: uid(),
+        texto: avisoForm.texto.trim(),
+        fecha: avisoForm.fecha,
+        hora: avisoForm.hora || "09:00"
+      };
+      await api.update("patrocinios", p.id, {
+        ...p,
+        avisos: [...(p.avisos || []), nuevo]
+      });
+      try {
+        await api.calCreateEvent({
+          titulo: "AVISO: " + nuevo.texto + " — " + p.nombre,
+          fecha: nuevo.fecha,
+          hora: nuevo.hora,
+          duracionMin: 15,
+          ubicacion: p.juzgado || "",
+          descripcion: "Patrocinio: " + p.nombre + (p.expediente ? " | Exp. " + p.expediente : "") + " | " + escLabelCorto(p.escritorio, cfg) + " | Recordatorio"
+        });
+      } catch (e) {}
+      setAvisoOpen(null);
+      setAvisoForm({});
+      await reload("patrocinios");
+      toast("Aviso agendado");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+    setSaving(false);
+  };
+  const delAviso = async (p, avisoId) => {
+    const avisos = (p.avisos || []).filter(a => a.id !== avisoId);
+    await api.update("patrocinios", p.id, {
+      ...p,
+      avisos
+    });
+    await reload("patrocinios");
   };
   const togglePaso = async (p, pasoId) => {
     const pasos = (p.pasos || []).map(x => x.id === pasoId ? {
@@ -6673,6 +7421,8 @@ function PatrociniosView({
     const plazosAb = (p.plazos || []).filter(pl => !pl.cumplido).sort((a, b) => String(a.vencimiento).localeCompare(String(b.vencimiento)));
     const pasosAb = (p.pasos || []).filter(x => !x.cumplido);
     const pasosOk = (p.pasos || []).filter(x => x.cumplido);
+    // El aviso se muestra hasta que pasa la fecha; despues desaparece solo
+    const avisosVig = (p.avisos || []).filter(a => soloFecha(a.fecha) >= today()).sort((a, b) => soloFecha(a.fecha).localeCompare(soloFecha(b.fecha)));
     const bit = p.bitacora || [];
     const sem = plazosAb[0] ? estadoPlazo(plazosAb[0].vencimiento) : null;
     const desvio = p.turnoSugerido && String(p.escritorio) !== String(p.turnoSugerido);
@@ -6945,6 +7695,83 @@ function PatrociniosView({
         }
       }, s.label));
     })), /*#__PURE__*/React.createElement("div", {
+      style: {
+        borderTop: "1px solid var(--border)",
+        padding: "14px 18px"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        marginBottom: 10
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 13,
+        fontWeight: 700,
+        color: "var(--text)",
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 6
+      }
+    }, /*#__PURE__*/React.createElement(Ico, {
+      d: IcoReloj,
+      size: 15,
+      color: "var(--gold)"
+    }), " Avisos"), /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: () => {
+        setAvisoOpen(p);
+        setAvisoForm({
+          fecha: today(),
+          hora: "09:00"
+        });
+      }
+    }, "Avisarme")), avisosVig.length === 0 && /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: "var(--muted)",
+        fontStyle: "italic",
+        padding: "6px 0"
+      }
+    }, "Sin avisos pendientes. \"Avisarme\" agenda un recordatorio suelto: suena y se va, no hay que tildarlo."), avisosVig.map(a => /*#__PURE__*/React.createElement("div", {
+      key: a.id,
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 11,
+        padding: "9px 13px",
+        background: "var(--surface2)",
+        borderRadius: 8,
+        borderLeft: "3px solid var(--gold)",
+        marginBottom: 6
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        flex: 1,
+        fontSize: 13,
+        color: "var(--text)"
+      }
+    }, a.texto), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 11,
+        color: "var(--gold)",
+        fontFamily: "DM Mono, monospace",
+        flexShrink: 0
+      }
+    }, fd(a.fecha), " ", a.hora), /*#__PURE__*/React.createElement("button", {
+      onClick: () => delAviso(p, a.id),
+      title: "Borrar aviso",
+      style: {
+        background: "none",
+        border: "none",
+        color: "#e74c3c",
+        cursor: "pointer",
+        fontSize: 13
+      }
+    }, "✕")))), /*#__PURE__*/React.createElement("div", {
       style: {
         borderTop: "1px solid var(--border)",
         padding: "14px 18px"
@@ -7248,6 +8075,13 @@ function PatrociniosView({
       d: IcoTransf,
       size: 13
     }), " Transferir escritorio"), /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: () => setInhOpen(true)
+    }, /*#__PURE__*/React.createElement(Ico, {
+      d: IcoReloj,
+      size: 13
+    }), " Días inhábiles"), /*#__PURE__*/React.createElement(Btn, {
       small: true,
       variant: "ghost",
       onClick: () => archivar(p)
@@ -7967,16 +8801,48 @@ function PatrociniosView({
     }
   }, fd(vencCalc), " a las 10:00 con cargo"), /*#__PURE__*/React.createElement("div", {
     style: {
+      marginTop: 10,
+      paddingTop: 10,
+      borderTop: "1px solid rgba(39,174,96,0.35)",
+      fontSize: 12,
+      color: "var(--text)",
+      lineHeight: 1.7
+    }
+  }, /*#__PURE__*/React.createElement("div", null, "Corre desde el ", /*#__PURE__*/React.createElement("b", null, diaNombre(detPlazo.inicio)), ". Cuenta:", " ", /*#__PURE__*/React.createElement("b", null, detPlazo.contados.map(f => diaNombre(f)).join(", ")), " → vence el", " ", /*#__PURE__*/React.createElement("b", null, diaNombreLargo(detPlazo.vencimiento)), " a las 10:00 con cargo."), detPlazo.saltados.length > 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 7,
+      display: "flex",
+      flexDirection: "column",
+      gap: 2
+    }
+  }, detPlazo.saltados.map((x, i) => /*#__PURE__*/React.createElement("div", {
+    key: i,
+    style: {
+      fontSize: 11,
+      color: x.clase === "finde" ? "var(--muted)" : inhTipo(x.tipo).color
+    }
+  }, "· ", x.texto)))), /*#__PURE__*/React.createElement("div", {
+    style: {
       fontSize: 11,
       color: "var(--muted)",
-      marginTop: 4,
+      marginTop: 8,
       lineHeight: 1.6
     }
-  }, "Corre desde el día hábil siguiente a la notificación. Descuenta sábados, domingos, feria y los días inhábiles cargados en Configuración. Se agenda en el calendario.")), /*#__PURE__*/React.createElement("div", {
+  }, "Si falta un feriado, el cálculo de arriba lo delata. Cargalo en ", /*#__PURE__*/React.createElement("b", null, "Días inhábiles"), " y volvé a mirar. Se agenda en el calendario.")), /*#__PURE__*/React.createElement("div", {
     style: {
       display: "flex",
       gap: 10,
-      justifyContent: "flex-end"
+      justifyContent: "space-between",
+      alignItems: "center"
+    }
+  }, /*#__PURE__*/React.createElement(Btn, {
+    small: true,
+    variant: "ghost",
+    onClick: () => setInhOpen(true)
+  }, "Ver / editar días inhábiles"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 10
     }
   }, /*#__PURE__*/React.createElement(Btn, {
     variant: "ghost",
@@ -7987,7 +8853,7 @@ function PatrociniosView({
   }, "Cancelar"), /*#__PURE__*/React.createElement(Btn, {
     onClick: savePlazo,
     disabled: saving || !vencCalc
-  }, saving ? "Guardando..." : "Cargar plazo"))), /*#__PURE__*/React.createElement(Modal, {
+  }, saving ? "Guardando..." : "Cargar plazo")))), /*#__PURE__*/React.createElement(Modal, {
     open: !!pasoOpen,
     onClose: () => {
       setPasoOpen(null);
@@ -8047,6 +8913,70 @@ function PatrociniosView({
     onClick: savePaso,
     disabled: saving
   }, saving ? "Guardando..." : "Agregar paso"))), /*#__PURE__*/React.createElement(Modal, {
+    open: !!avisoOpen,
+    onClose: () => {
+      setAvisoOpen(null);
+      setAvisoForm({});
+    },
+    title: "Avisarme"
+  }, avisoOpen && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 13,
+      color: "var(--muted)",
+      marginBottom: 14
+    }
+  }, "Caso: ", /*#__PURE__*/React.createElement("b", {
+    style: {
+      color: "var(--text)"
+    }
+  }, avisoOpen.nombre)), /*#__PURE__*/React.createElement(Input, {
+    label: "De qué te querés acordar *",
+    value: avisoForm.texto,
+    onChange: v => af("texto", v),
+    placeholder: "Llamar a la clienta antes de la audiencia",
+    required: true
+  }), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "Fecha *",
+    value: avisoForm.fecha,
+    onChange: v => af("fecha", v),
+    type: "date",
+    required: true
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Hora",
+    value: avisoForm.hora,
+    onChange: v => af("hora", v),
+    type: "time"
+  })), /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: "10px 14px",
+      background: "var(--surface2)",
+      borderRadius: 8,
+      fontSize: 11,
+      color: "var(--muted)",
+      lineHeight: 1.6,
+      marginBottom: 14
+    }
+  }, "Se agenda en el calendario como ", /*#__PURE__*/React.createElement("b", null, "AVISO:"), ", aparece en Próximos eventos y suena una hora antes y a la hora exacta. No hay que tildarlo: cuando pasa la fecha desaparece solo de la ficha. Si es una tarea con seguimiento, usá ", /*#__PURE__*/React.createElement("b", null, "Agregar paso"), " en lugar de esto."), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 10,
+      justifyContent: "flex-end"
+    }
+  }, /*#__PURE__*/React.createElement(Btn, {
+    variant: "ghost",
+    onClick: () => {
+      setAvisoOpen(null);
+      setAvisoForm({});
+    }
+  }, "Cancelar"), /*#__PURE__*/React.createElement(Btn, {
+    onClick: saveAviso,
+    disabled: saving
+  }, saving ? "Guardando..." : "Agendar aviso"))), /*#__PURE__*/React.createElement(DiasInhabilesModal, {
+    open: inhOpen,
+    onClose: () => setInhOpen(false),
+    data: data,
+    reload: reload
+  }), /*#__PURE__*/React.createElement(Modal, {
     open: !!transferOpen,
     onClose: () => {
       setTransferOpen(null);
@@ -8971,8 +9901,6 @@ function ConfigPatrocinios({
   const [nom1, setNom1] = useState("");
   const [nom2, setNom2] = useState("");
   const [saving, setSaving] = useState(false);
-  const [nuevaFecha, setNuevaFecha] = useState("");
-  const [nuevoMotivo, setNuevoMotivo] = useState("");
   useEffect(() => {
     if (open) {
       setNom1(cfg?.esc1_nombre || "Sofia");
@@ -8980,7 +9908,6 @@ function ConfigPatrocinios({
     }
   }, [open, cfg]);
   const cargaInicial = String(cfg?.carga_inicial) === "TRUE";
-  const inhabiles = [...(data.inhabiles || [])].sort((a, b) => String(a.fecha).localeCompare(String(b.fecha)));
   const guardarNombres = async () => {
     setSaving(true);
     try {
@@ -8999,24 +9926,6 @@ function ConfigPatrocinios({
     await api.setConfig("carga_inicial", nuevo);
     if (reloadCfg) await reloadCfg();
     toast(nuevo === "TRUE" ? "Modo carga inicial activado" : "Reparto automático activado ✓");
-  };
-  const addInhabil = async () => {
-    if (!nuevaFecha) {
-      toast("Elegí una fecha", "warn");
-      return;
-    }
-    await api.create("inhabiles", {
-      fecha: nuevaFecha,
-      motivo: nuevoMotivo || "Inhábil"
-    });
-    setNuevaFecha("");
-    setNuevoMotivo("");
-    await reload("inhabiles");
-    toast("Día inhábil agregado");
-  };
-  const delInhabil = async id => {
-    await api.delete("inhabiles", id);
-    await reload("inhabiles");
   };
   return /*#__PURE__*/React.createElement(Modal, {
     open: open,
@@ -9135,106 +10044,10 @@ function ConfigPatrocinios({
       color: "var(--muted)",
       marginBottom: 8
     }
-  }, "Días inhábiles (Bell Ville)"), /*#__PURE__*/React.createElement("div", {
-    style: {
-      fontSize: 12,
-      color: "var(--muted)",
-      lineHeight: 1.6,
-      marginBottom: 12
-    }
-  }, "Sábados, domingos y la feria judicial (enero y 1ª quincena de julio) ya están contemplados. Acá se agregan feriados, asuetos y paros.", /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("a", {
-    href: "https://www.justiciacordoba.gob.ar/justiciacordoba/servicios/DiasInhabiles.aspx",
-    target: "_blank",
-    rel: "noopener noreferrer",
-    style: {
-      color: "var(--gold)"
-    }
-  }, "Consultar el listado oficial del TSJ →")), /*#__PURE__*/React.createElement("div", {
-    style: {
-      display: "flex",
-      gap: 8,
-      marginBottom: 12,
-      alignItems: "center",
-      flexWrap: "wrap"
-    }
-  }, /*#__PURE__*/React.createElement("input", {
-    type: "date",
-    value: nuevaFecha,
-    onChange: e => setNuevaFecha(e.target.value),
-    style: {
-      background: "var(--input-bg)",
-      border: "1.5px solid var(--border)",
-      borderRadius: 8,
-      padding: "7px 12px",
-      fontSize: 13,
-      color: "var(--text)",
-      outline: "none"
-    }
-  }), /*#__PURE__*/React.createElement("input", {
-    value: nuevoMotivo,
-    onChange: e => setNuevoMotivo(e.target.value),
-    placeholder: "Motivo (feriado, asueto, paro...)",
-    style: {
-      flex: 1,
-      minWidth: 180,
-      background: "var(--input-bg)",
-      border: "1.5px solid var(--border)",
-      borderRadius: 8,
-      padding: "7px 12px",
-      fontSize: 13,
-      color: "var(--text)",
-      outline: "none"
-    }
-  }), /*#__PURE__*/React.createElement(Btn, {
-    small: true,
-    onClick: addInhabil
-  }, "+ Agregar")), /*#__PURE__*/React.createElement("div", {
-    style: {
-      maxHeight: 200,
-      overflowY: "auto",
-      display: "flex",
-      flexDirection: "column",
-      gap: 4
-    }
-  }, inhabiles.map(i => /*#__PURE__*/React.createElement("div", {
-    key: i.id,
-    style: {
-      display: "flex",
-      alignItems: "center",
-      gap: 10,
-      padding: "7px 12px",
-      background: "var(--surface2)",
-      borderRadius: 7,
-      fontSize: 12
-    }
-  }, /*#__PURE__*/React.createElement("span", {
-    style: {
-      fontFamily: "DM Mono, monospace",
-      color: "var(--text)",
-      fontWeight: 600
-    }
-  }, fd(i.fecha)), /*#__PURE__*/React.createElement("span", {
-    style: {
-      flex: 1,
-      color: "var(--muted)"
-    }
-  }, i.motivo), /*#__PURE__*/React.createElement("button", {
-    onClick: () => delInhabil(i.id),
-    style: {
-      background: "none",
-      border: "none",
-      color: "#e74c3c",
-      cursor: "pointer",
-      fontSize: 14
-    }
-  }, "✕"))), !inhabiles.length && /*#__PURE__*/React.createElement("div", {
-    style: {
-      fontSize: 12,
-      color: "var(--muted)",
-      padding: 10,
-      textAlign: "center"
-    }
-  }, "Ningún día inhábil cargado todavía"))), /*#__PURE__*/React.createElement("div", {
+  }, "Días inhábiles, feriados y feria judicial"), /*#__PURE__*/React.createElement(DiasInhabilesPanel, {
+    data: data,
+    reload: reload
+  })), /*#__PURE__*/React.createElement("div", {
     style: {
       display: "flex",
       justifyContent: "flex-end",
@@ -9820,6 +10633,66 @@ function InformeDefensoria({
 // ─────────────────────────────────────────────────────────
 // LOADING SCREEN
 // ─────────────────────────────────────────────────────────
+// Nombres legibles de las entidades para el cartel de fallas
+const ENTIDAD_LABEL = {
+  presos: "imputados",
+  tareas: "tareas",
+  novedades: "novedades",
+  vistas: "vistas",
+  patrocinios: "patrocinios",
+  escritos: "escritos",
+  vlGlobal: "videollamadas",
+  inhabiles: "días inhábiles",
+  sugerencias: "sugerencias"
+};
+
+// PATRONUS6 — Cartel de datos incompletos. Va arriba de todo, fijo, hasta que
+// se resuelva: el problema de antes era justamente que la falla no se veia.
+function AvisoDatosIncompletos({
+  fallas,
+  onReintentar,
+  reintentando
+}) {
+  const claves = Object.keys(fallas || {});
+  if (!claves.length) return null;
+  const conCache = claves.filter(k => fallas[k].hayCache);
+  const sinCache = claves.filter(k => !fallas[k].hayCache);
+  const nombres = arr => arr.map(k => ENTIDAD_LABEL[k] || k).join(", ");
+  const tsMasViejo = conCache.length ? Math.min(...conCache.map(k => fallas[k].ts).filter(Boolean)) : null;
+  return /*#__PURE__*/React.createElement("div", {
+    style: {
+      background: "rgba(192,57,43,0.10)",
+      borderBottom: "2px solid #c0392b",
+      padding: "12px 32px",
+      display: "flex",
+      alignItems: "center",
+      gap: 16,
+      flexWrap: "wrap"
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      flex: 1,
+      minWidth: 260
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 13,
+      fontWeight: 700,
+      color: "#c0392b",
+      marginBottom: 3
+    }
+  }, "No se pudieron cargar todos los datos"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "var(--text)",
+      lineHeight: 1.6
+    }
+  }, sinCache.length > 0 && /*#__PURE__*/React.createElement("span", null, "No hay datos de ", /*#__PURE__*/React.createElement("b", null, nombres(sinCache)), ": lo que se ve está vacío por la falla, no porque no haya casos. "), conCache.length > 0 && /*#__PURE__*/React.createElement("span", null, "Se está mostrando la última copia guardada de ", /*#__PURE__*/React.createElement("b", null, nombres(conCache)), tsMasViejo ? " (" + fechaCache(tsMasViejo) + ")" : "", ". Puede estar desactualizada. "), /*#__PURE__*/React.createElement("b", null, "No cargues ni edites casos hasta reintentar"), ", porque el reparto por turno se calcula sobre estos números.")), /*#__PURE__*/React.createElement(Btn, {
+    small: true,
+    onClick: onReintentar,
+    disabled: reintentando
+  }, reintentando ? "Reintentando..." : "↻ Reintentar"));
+}
 function LoadingScreen({
   status
 }) {
@@ -9928,6 +10801,8 @@ function App() {
   const [focusItem, setFocusItem] = useState(null);
   const [loading, setLoading] = useState(true);
   const [loadStatus, setLoadStatus] = useState("Conectando con Google Sheets...");
+  const [fallas, setFallas] = useState({});
+  const [reintentando, setReintentando] = useState(false);
   const [toasts, setToasts] = useState([]);
   const [modal, setModal] = useState(null);
   const toast = useCallback((msg, type = "ok") => {
@@ -9955,24 +10830,46 @@ function App() {
         ...prev,
         [entity]: result
       }));
+      guardarCache(entity, result);
+      setFallas(prev => {
+        const n = {
+          ...prev
+        };
+        delete n[entity];
+        return n;
+      });
     } catch (e) {
       toast(e.message, "error");
     }
   }, [toast]);
+
+  // PATRONUS6 — Una entidad que falla NO queda como lista vacia. Antes si, y
+  // era imposible distinguir "el Sheet esta vacio" de "se cayo la conexion":
+  // mostraba cero imputados sin decir nada. Ahora se usa la ultima copia
+  // guardada y queda anotada la falla para avisar arriba de todo.
   const loadAll = useCallback(async () => {
     setLoading(true);
     const entities = ["presos", "tareas", "novedades", "vistas", "patrocinios", "escritos", "vlGlobal", "inhabiles", "sugerencias"];
     const newData = {};
+    const nuevasFallas = {};
     for (const entity of entities) {
       setLoadStatus(`Cargando ${entity}...`);
       try {
         newData[entity] = await api.getAll(entity);
+        guardarCache(entity, newData[entity]);
       } catch (e) {
-        newData[entity] = [];
+        const cache = leerCache(entity);
+        newData[entity] = cache ? cache.datos : [];
+        nuevasFallas[entity] = {
+          msg: e.message,
+          ts: cache ? cache.ts : null,
+          hayCache: !!cache
+        };
         console.warn(entity, e.message);
       }
     }
     setData(newData);
+    setFallas(nuevasFallas);
     try {
       const cf = await api.getConfig();
       setCfg(cf || {});
@@ -9981,6 +10878,28 @@ function App() {
     }
     setLoading(false);
   }, []);
+  const reintentarFallas = useCallback(async () => {
+    const pendientes = Object.keys(fallas);
+    if (!pendientes.length) return;
+    setReintentando(true);
+    const quedan = {
+      ...fallas
+    };
+    for (const entity of pendientes) {
+      try {
+        const result = await api.getAll(entity);
+        setData(prev => ({
+          ...prev,
+          [entity]: result
+        }));
+        guardarCache(entity, result);
+        delete quedan[entity];
+      } catch (e) {/* sigue fallando */}
+    }
+    setFallas(quedan);
+    setReintentando(false);
+    if (!Object.keys(quedan).length) toast("Datos actualizados ✓");else toast("Todavía no se pudo con: " + Object.keys(quedan).join(", "), "warn");
+  }, [fallas, toast]);
   const reloadCfg = useCallback(async () => {
     try {
       const cf = await api.getConfig();
@@ -10104,7 +11023,11 @@ function App() {
       minHeight: "100vh",
       background: "var(--bg)"
     }
-  }, view === "dashboard" && /*#__PURE__*/React.createElement(Dashboard, {
+  }, /*#__PURE__*/React.createElement(AvisoDatosIncompletos, {
+    fallas: fallas,
+    onReintentar: reintentarFallas,
+    reintentando: reintentando
+  }), view === "dashboard" && /*#__PURE__*/React.createElement(Dashboard, {
     data: data,
     setView: setView,
     openModal: openModal,
@@ -10145,6 +11068,7 @@ function App() {
     foco: focusItem?.vista === "novedades" ? focusItem.id : null,
     limpiarFoco: limpiarFoco
   }), view === "patrocinios" && /*#__PURE__*/React.createElement(PatrociniosView, {
+    datosIncompletos: !!fallas.patrocinios,
     data: data,
     reload: reload,
     cfg: cfg,
