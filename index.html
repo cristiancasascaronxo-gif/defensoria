@@ -407,7 +407,19 @@ const api = {
         await dormir(1000 * Math.pow(2, i)); // 1s, 2s
       }
     }
-    const msg = ultimo && (ultimo.name === "AbortError" || String(ultimo.message).includes("aborted")) ? "La conexión tardó demasiado (más de 30 segundos)" : ultimo ? ultimo.message : "Error de conexión";
+    // SEPTIEMBRE1 — De acá salen los duplicados. Si una ESCRITURA se corta por
+    // timeout, el dato puede haber quedado guardado igual: el corte es del lado
+    // del navegador, no del Sheet. Decir "falló" a secas empuja a repetir la
+    // carga y ahí aparece el registro repetido.
+    const abortada = ultimo && (ultimo.name === "AbortError" || String(ultimo.message).includes("aborted"));
+    let msg;
+    if (abortada && !puedeReintentar) {
+      msg = "La conexión tardó más de 30 segundos y se cortó. OJO: el dato PUEDE haber quedado guardado igual. " + "Actualizá con ↻ y fijate si ya está antes de volver a cargarlo.";
+    } else if (abortada) {
+      msg = "La conexión tardó demasiado (más de 30 segundos)";
+    } else {
+      msg = ultimo ? ultimo.message : "Error de conexión";
+    }
     throw new Error(msg);
   },
   getAll: entity => api.call("getAll", entity),
@@ -826,6 +838,119 @@ const feriasDeAnio = y => {
 };
 const hayPuentes = y => !!PUENTES_CONOCIDOS[y];
 const hayFeriaInvierno = y => !!FERIA_INVIERNO_CONOCIDA[y];
+
+// ─────────────────────────────────────────────────────────
+// QUERELLAS — QUERELLANTE PARTICULAR (SEPTIEMBRE1)
+// ─────────────────────────────────────────────────────────
+// Acá la Defensoría ACUSA, no defiende. Por eso va aparte de Imputados y por
+// eso hay chequeo de conflicto: no se puede representar al querellante y al
+// imputado en la misma causa.
+//
+// Los plazos corren en DÍAS HÁBILES, así que usan el mismo motor que los
+// plazos procesales de patrocinios. Lo que cambia es que a lo notificado por
+// cédula digital se le suman 3 días hábiles antes de que empiece a correr.
+
+const DIAS_CEDULA = 3;
+
+// Vencimiento contando la demora de la cédula digital cuando corresponde.
+// Los 3 días de la cédula también son hábiles, así que se encadenan sin
+// sorpresas: primero se tiene por notificado, después corre el plazo.
+const vencimientoQuerella = (fechaNotifISO, dias, porCedula, inhabiles) => {
+  if (!fechaNotifISO || !dias) return null;
+  const base = porCedula ? calcularVencimiento(fechaNotifISO, DIAS_CEDULA, inhabiles) : fechaNotifISO;
+  return calcularVencimiento(base, dias, inhabiles);
+};
+
+// Detalle en dos tramos, para que se vea de dónde sale cada día
+const detalleQuerella = (fechaNotifISO, dias, porCedula, inhabiles) => {
+  if (!fechaNotifISO || !dias) return null;
+  if (!porCedula) return {
+    cedula: null,
+    plazo: detalleComputo(fechaNotifISO, dias, inhabiles)
+  };
+  const dc = detalleComputo(fechaNotifISO, DIAS_CEDULA, inhabiles);
+  if (!dc) return null;
+  return {
+    cedula: dc,
+    plazo: detalleComputo(dc.vencimiento, dias, inhabiles)
+  };
+};
+const QUE_ETAPAS = {
+  instruccion: {
+    label: "Instrucción",
+    color: "#e67e22"
+  },
+  camara: {
+    label: "Cámara",
+    color: "#2980b9"
+  },
+  debate: {
+    label: "Debate",
+    color: "#c0392b"
+  },
+  terminada: {
+    label: "Terminada",
+    color: "#27ae60"
+  }
+};
+const queEtapa = e => QUE_ETAPAS[e] || QUE_ETAPAS.instruccion;
+
+// Hitos del CPP Córdoba (Ley 8123, con la reforma de la Ley 10.457).
+// Los plazos con dias:null no vencen: son oportunidades o hechos a registrar.
+const QUE_HITOS = [{
+  id: "instancia",
+  etapa: "instruccion",
+  label: "Instancia de constitución",
+  cita: "art. 91",
+  dias: null,
+  ayuda: "Se puede pedir desde iniciada la investigación y hasta su clausura."
+}, {
+  id: "resolucion",
+  etapa: "instruccion",
+  label: "Resolución del Fiscal",
+  cita: "art. 92",
+  dias: 3,
+  desde: "fechaInstancia",
+  cedula: false,
+  ayuda: "El Fiscal o el Juez de Control resuelven en el término de tres días."
+}, {
+  id: "rechazo",
+  etapa: "instruccion",
+  label: "Si rechaza: ocurrir ante el Juez de Control",
+  cita: "art. 93",
+  dias: null,
+  ayuda: "Si rechaza el Fiscal, se ocurre ante el Juez de Control y esa resolución no es apelable. Si el rechazo lo dispuso el Juez de Control, sí es apelable."
+}, {
+  id: "citacion",
+  etapa: "camara",
+  label: "Citación a juicio: comparecer, examinar y recusar",
+  cita: "art. 361",
+  dias: 10,
+  desde: "fechaCitacion",
+  cedula: "citacionPorCedula",
+  ayuda: "Este plazo NO es para ofrecer prueba. Es para comparecer, examinar las actuaciones y recusar."
+}, {
+  id: "prueba",
+  etapa: "camara",
+  label: "Ofrecer prueba",
+  cita: "art. 363",
+  dias: 10,
+  desde: "fechaNotifPrueba",
+  cedula: "pruebaPorCedula",
+  critico: true,
+  ayuda: "Plazo común de diez días que arranca con una notificación POSTERIOR al vencimiento del plazo del art. 361. Es un plazo distinto y aparte."
+}];
+
+// El art. 95 no es un plazo: es la pérdida de la querella entera.
+const QUE_ART95 = "Se considera que el querellante renunció a su intervención cuando, regularmente citado, no compareciera a la primera audiencia del debate o no presentare conclusiones.";
+
+// Chequeo de conflicto: no se puede representar al querellante y al imputado
+// en la misma causa. Compara por SAC contra los imputados cargados.
+const conflictoPorSac = (sac, presos) => {
+  const t = String(sac || "").replace(/\D/g, "");
+  if (!t) return null;
+  return (presos || []).find(p => String(p.sac || "").replace(/\D/g, "") === t) || null;
+};
 
 // ─────────────────────────────────────────────────────────
 // INTERNACIONES (PATRONUS7)
@@ -1606,6 +1731,10 @@ const NAV = [{
   icon: "✚",
   label: "Internaciones"
 }, {
+  id: "querellas",
+  icon: "§",
+  label: "Querellas"
+}, {
   id: "sugerencias",
   icon: "✉",
   label: "Sugerencias"
@@ -1622,7 +1751,8 @@ function Sidebar({
     escritos: data.escritos?.filter(e => e.status === "en_proceso").length || 0,
     videollamadas: data.vlGlobal?.filter(v => v.estado === "pendiente" || v.estado === "confirmado").length || 0,
     sugerencias: data.sugerencias?.filter(s => !s.visto).length || 0,
-    internaciones: data.internaciones?.filter(i => !i.archivado && i.estado !== "cerrada").length || 0
+    internaciones: data.internaciones?.filter(i => !i.archivado && i.estado !== "cerrada").length || 0,
+    querellas: data.querellas?.filter(x => !x.archivado).length || 0
   };
   return /*#__PURE__*/React.createElement("div", {
     style: {
@@ -5604,6 +5734,11 @@ const RUBROS = {
     label: "Internación",
     icono: "✚",
     color: "#c0392b"
+  },
+  querella: {
+    label: "Querella",
+    icono: "§",
+    color: "#16a085"
   }
 };
 
@@ -5641,6 +5776,8 @@ const recolectarPendientes = (data, cfg) => {
       rubro: "paso",
       id: p.id,
       vista: "patrocinios",
+      pasoId: x.id,
+      patrocinio: p,
       titulo: x.descripcion || "Paso a seguir",
       quien: p.nombre,
       fecha: x.fechaLimite,
@@ -5691,6 +5828,27 @@ const recolectarPendientes = (data, cfg) => {
     extra: v.estado === "confirmado" ? "Confirmada" : "Sin confirmar"
   }));
 
+  // Querellas: plazos del CPP, con la demora de la cedula digital si aplica
+  (data.querellas || []).filter(x => !x.archivado && x.etapa !== "terminada").forEach(x => {
+    QUE_HITOS.filter(h => h.dias && h.desde).forEach(h => {
+      const desde = soloFecha(x[h.desde]);
+      if (!desde) return;
+      if (h.id === "prueba" && x.pruebaOfrecida) return;
+      const venc = vencimientoQuerella(desde, h.dias, h.cedula ? !!x[h.cedula] : false, data.inhabiles || []);
+      if (!venc) return;
+      push({
+        rubro: "querella",
+        id: x.id,
+        vista: "querellas",
+        titulo: h.label,
+        quien: x.querellante,
+        fecha: venc,
+        detalle: h.cita + " · vence a las 10:00 con cargo",
+        extra: x.sac ? "SAC " + x.sac : ""
+      });
+    });
+  });
+
   // Internaciones: vence el plazo de 10 dias corridos del AR 1575
   (data.internaciones || []).filter(i => !i.archivado && i.estado !== "cerrada").forEach(i => {
     const r = relojInternacion(i, data.inhabiles || []);
@@ -5710,10 +5868,57 @@ const recolectarPendientes = (data, cfg) => {
 };
 function TarjetaPendiente({
   it,
-  onClick
+  onClick,
+  onTildar,
+  tildado,
+  onDeshacer
 }) {
   const r = RUBROS[it.rubro] || RUBROS.tarea;
   const [hover, setHover] = useState(false);
+
+  // SEPTIEMBRE1 — Solo los pasos a seguir se tildan desde acá. Un plazo
+  // procesal, una vista o una internación se cierran con más datos: no
+  // corresponde despacharlos de un clic desde una lista.
+  const tildable = it.rubro === "paso" && !!onTildar;
+  if (tildado) {
+    return /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 13,
+        padding: "14px 17px",
+        background: "var(--surface2)",
+        border: "1.5px dashed var(--border)",
+        borderRadius: 11,
+        opacity: 0.75
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 18,
+        color: "#27ae60"
+      }
+    }, "✓"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        flex: 1,
+        minWidth: 0
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 14,
+        color: "var(--muted)",
+        textDecoration: "line-through"
+      }
+    }, it.titulo), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: "var(--muted)"
+      }
+    }, "Marcado como cumplido")), /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: onDeshacer
+    }, "Deshacer"));
+  }
   return /*#__PURE__*/React.createElement("div", {
     onClick: onClick,
     onMouseEnter: () => setHover(true),
@@ -5731,7 +5936,38 @@ function TarjetaPendiente({
       transition: "all 0.14s",
       transform: hover ? "translateX(3px)" : "none"
     }
-  }, /*#__PURE__*/React.createElement("div", {
+  }, tildable ? /*#__PURE__*/React.createElement("button", {
+    onClick: e => {
+      e.stopPropagation();
+      onTildar();
+    },
+    title: "Marcar como cumplido",
+    style: {
+      width: 42,
+      height: 42,
+      borderRadius: 10,
+      flexShrink: 0,
+      background: "transparent",
+      border: "2px solid " + r.color + "77",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      fontSize: 19,
+      color: r.color,
+      cursor: "pointer",
+      transition: "all 0.14s"
+    },
+    onMouseEnter: e => {
+      e.currentTarget.style.background = "#27ae60";
+      e.currentTarget.style.borderColor = "#27ae60";
+      e.currentTarget.style.color = "#fff";
+    },
+    onMouseLeave: e => {
+      e.currentTarget.style.background = "transparent";
+      e.currentTarget.style.borderColor = r.color + "77";
+      e.currentTarget.style.color = r.color;
+    }
+  }, "✓") : /*#__PURE__*/React.createElement("div", {
     style: {
       width: 42,
       height: 42,
@@ -5808,9 +6044,59 @@ function InformeApertura({
   data,
   cfg,
   onIr,
-  onCerrar
+  onCerrar,
+  reload
 }) {
-  const items = recolectarPendientes(data, cfg);
+  const {
+    toast
+  } = useApp();
+  // Los tildados quedan en gris con "Deshacer" hasta que se cierra el informe.
+  // No desaparecen de golpe: un clic equivocado tiene que poder revertirse.
+  const [tildados, setTildados] = useState({});
+  const [enCurso, setEnCurso] = useState({});
+  const clave = it => it.rubro + "|" + it.id + "|" + (it.pasoId || it.fecha);
+  const setCumplido = async (it, valor) => {
+    const k = clave(it);
+    if (enCurso[k]) return;
+    setEnCurso(e => ({
+      ...e,
+      [k]: true
+    }));
+    setTildados(t => ({
+      ...t,
+      [k]: valor
+    }));
+    try {
+      const p = (data.patrocinios || []).find(x => x.id === it.id) || it.patrocinio;
+      const pasos = (p.pasos || []).map(x => x.id === it.pasoId ? {
+        ...x,
+        cumplido: valor,
+        fechaCumplido: valor ? today() : ""
+      } : x);
+      await api.update("patrocinios", p.id, {
+        ...p,
+        pasos
+      });
+      await reload("patrocinios");
+    } catch (e) {
+      setTildados(t => {
+        const n = {
+          ...t
+        };
+        delete n[k];
+        return n;
+      });
+      toast(e.message, "error");
+    }
+    setEnCurso(e => {
+      const n = {
+        ...e
+      };
+      delete n[k];
+      return n;
+    });
+  };
+  const [items] = useState(() => recolectarPendientes(data, cfg));
   const vencidos = items.filter(i => i.cuando === "vencido");
   const deHoy = items.filter(i => i.cuando === "hoy");
   const deManana = items.filter(i => i.cuando === "manana");
@@ -5870,7 +6156,10 @@ function InformeApertura({
     }, lista.map((it, k) => /*#__PURE__*/React.createElement(TarjetaPendiente, {
       key: it.rubro + it.id + it.fecha + k,
       it: it,
-      onClick: () => onIr(it.vista, it.id)
+      onClick: () => onIr(it.vista, it.id),
+      tildado: !!tildados[clave(it)],
+      onTildar: it.rubro === "paso" ? () => setCumplido(it, true) : null,
+      onDeshacer: () => setCumplido(it, false)
     }))));
   };
   return /*#__PURE__*/React.createElement("div", {
@@ -5940,17 +6229,756 @@ function InformeApertura({
     lista: deManana
   }), /*#__PURE__*/React.createElement("div", {
     style: {
-      position: "sticky",
+      height: 78
+    }
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      position: "fixed",
+      left: 0,
+      right: 0,
       bottom: 0,
-      paddingTop: 18,
-      paddingBottom: 6,
-      background: "linear-gradient(to bottom, transparent, var(--bg) 32%)",
+      paddingTop: 26,
+      paddingBottom: 18,
+      background: "linear-gradient(to bottom, transparent, var(--bg) 45%)",
       display: "flex",
-      justifyContent: "center"
+      justifyContent: "center",
+      pointerEvents: "none"
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      pointerEvents: "auto"
     }
   }, /*#__PURE__*/React.createElement(Btn, {
     onClick: onCerrar
-  }, "Entendido, ir al sistema"))));
+  }, "Entendido, ir al sistema")))));
+}
+
+// ═════════════════════════════════════════════════════════
+// QUERELLAS (SEPTIEMBRE1)
+// ═════════════════════════════════════════════════════════
+
+function QuerellasView({
+  data,
+  reload,
+  foco,
+  limpiarFoco
+}) {
+  const {
+    toast
+  } = useApp();
+  const querellas = data.querellas || [];
+  const inhabiles = data.inhabiles || [];
+  const [tab, setTab] = useState("activas");
+  const [q, setQ] = useState("");
+  const [exp, setExp] = useState(null);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [form, setForm] = useState({});
+  const [saving, setSaving] = useState(false);
+  const [nota, setNota] = useState({});
+  const f = (k, v) => setForm(p => ({
+    ...p,
+    [k]: v
+  }));
+  useEffect(() => {
+    if (foco) {
+      setExp(foco);
+      setTab("activas");
+      limpiarFoco && limpiarFoco();
+    }
+  }, [foco]);
+  const activas = querellas.filter(x => !x.archivado);
+  const archivadas = querellas.filter(x => x.archivado);
+  const lista = (tab === "activas" ? activas : archivadas).filter(x => {
+    const t = q.trim().toLowerCase();
+    if (!t) return true;
+    return [x.querellante, x.dni, x.sac, x.caratula, x.delito, (x.imputados || []).join(" ")].some(v => String(v || "").toLowerCase().includes(t));
+  }).sort((a, b) => String(b.fechaCreacion || "").localeCompare(String(a.fechaCreacion || "")));
+
+  // Vencimiento de un hito, si tiene plazo y fecha de arranque
+  const vencHito = (x, h) => {
+    if (!h.dias || !h.desde) return null;
+    const desde = soloFecha(x[h.desde]);
+    if (!desde) return null;
+    const porCedula = h.cedula ? !!x[h.cedula] : false;
+    return {
+      venc: vencimientoQuerella(desde, h.dias, porCedula, inhabiles),
+      desde,
+      porCedula
+    };
+  };
+  const guardar = async () => {
+    if (!String(form.querellante || "").trim()) {
+      toast("Falta el nombre del querellante", "warn");
+      return;
+    }
+    // Chequeo de conflicto: no podemos estar de los dos lados de la misma causa
+    if (!form.id) {
+      const ch = conflictoPorSac(form.sac, data.presos);
+      if (ch) {
+        toast("CONFLICTO: el SAC " + form.sac + " ya figura en Imputados (" + ch.nombre + "). No se puede representar al querellante y al imputado en la misma causa.", "error");
+        return;
+      }
+    }
+    setSaving(true);
+    try {
+      const payload = {
+        ...form,
+        querellante: String(form.querellante).trim().toUpperCase()
+      };
+      if (form.id) await api.update("querellas", form.id, payload);else await api.create("querellas", {
+        ...payload,
+        fechaCreacion: today(),
+        historial: [],
+        bitacora: [{
+          id: uid(),
+          fecha: today(),
+          texto: "Querella cargada."
+        }]
+      });
+      setModalOpen(false);
+      setForm({});
+      await reload("querellas");
+      toast(form.id ? "Querella actualizada" : "Querella cargada");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+    setSaving(false);
+  };
+  const patch = async (x, campos, texto) => {
+    try {
+      const bit = texto ? [...(x.bitacora || []), {
+        id: uid(),
+        fecha: today(),
+        texto
+      }] : x.bitacora || [];
+      await api.update("querellas", x.id, {
+        ...x,
+        ...campos,
+        bitacora: bit
+      });
+      await reload("querellas");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  const addNota = async x => {
+    const t = String(nota[x.id] || "").trim();
+    if (!t) return;
+    await patch(x, {}, t);
+    setNota(p => ({
+      ...p,
+      [x.id]: ""
+    }));
+  };
+  const lbl = {
+    fontSize: 10,
+    fontFamily: "DM Mono, monospace",
+    textTransform: "uppercase",
+    letterSpacing: "0.07em",
+    color: "var(--muted)",
+    marginBottom: 4,
+    display: "block"
+  };
+  return /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: "28px 32px",
+      maxWidth: 1180,
+      margin: "0 auto"
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      justifyContent: "space-between",
+      alignItems: "flex-start",
+      marginBottom: 20,
+      flexWrap: "wrap",
+      gap: 12
+    }
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("h1", {
+    style: {
+      fontFamily: "Lora, serif",
+      fontSize: 26,
+      fontWeight: 700,
+      color: "var(--text)",
+      margin: 0
+    }
+  }, "Querellas"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "var(--muted)",
+      marginTop: 5,
+      lineHeight: 1.6
+    }
+  }, "Querellante particular (CPP Córdoba, Ley 8123). Acá la Defensoría acusa. Plazos en ", /*#__PURE__*/React.createElement("b", null, "días hábiles"), "; lo notificado por cédula digital suma ", /*#__PURE__*/React.createElement("b", null, "3 días hábiles"), ".")), /*#__PURE__*/React.createElement(Btn, {
+    onClick: () => {
+      setForm({
+        etapa: "instruccion",
+        imputados: [],
+        archivado: false
+      });
+      setModalOpen(true);
+    }
+  }, "+ Nueva querella")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 8,
+      marginBottom: 16,
+      flexWrap: "wrap",
+      alignItems: "center"
+    }
+  }, [["activas", "Activas (" + activas.length + ")"], ["archivadas", "Archivadas (" + archivadas.length + ")"]].map(([v, l]) => /*#__PURE__*/React.createElement("button", {
+    key: v,
+    onClick: () => setTab(v),
+    style: {
+      padding: "6px 14px",
+      borderRadius: 8,
+      fontSize: 12.5,
+      cursor: "pointer",
+      border: "1.5px solid " + (tab === v ? "var(--gold)" : "var(--border)"),
+      background: tab === v ? "rgba(212,175,55,0.12)" : "transparent",
+      color: tab === v ? "var(--gold)" : "var(--muted)",
+      fontWeight: tab === v ? 700 : 400
+    }
+  }, l)), /*#__PURE__*/React.createElement("input", {
+    value: q,
+    onChange: e => setQ(e.target.value),
+    placeholder: "Buscar por apellido, DNI, SAC, carátula o delito...",
+    style: {
+      flex: 1,
+      minWidth: 220,
+      background: "var(--input-bg)",
+      border: "1.5px solid var(--border)",
+      borderRadius: 8,
+      padding: "7px 12px",
+      fontSize: 13,
+      color: "var(--text)",
+      outline: "none"
+    }
+  })), lista.length === 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: 40,
+      textAlign: "center",
+      color: "var(--muted)",
+      fontSize: 13
+    }
+  }, q ? "Sin resultados" : tab === "activas" ? "No hay querellas activas." : "No hay querellas archivadas."), lista.map(x => {
+    const et = queEtapa(x.etapa);
+    const abierta = exp === x.id;
+    const riesgo95 = x.etapa === "debate" && (!x.comparecioDebate || !x.conclusionesPresentadas);
+    return /*#__PURE__*/React.createElement("div", {
+      key: x.id,
+      style: {
+        background: "var(--surface)",
+        border: "1.5px solid " + (riesgo95 ? "#c0392b" : "var(--border)"),
+        borderLeft: "4px solid " + (x.archivado ? "var(--muted)" : et.color),
+        borderRadius: 11,
+        marginBottom: 10,
+        overflow: "hidden"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      onClick: () => setExp(abierta ? null : x.id),
+      style: {
+        padding: "13px 17px",
+        cursor: "pointer",
+        display: "flex",
+        alignItems: "center",
+        gap: 13,
+        flexWrap: "wrap"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        flex: 1,
+        minWidth: 200
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 15,
+        fontWeight: 700,
+        color: "var(--text)",
+        fontFamily: "Lora, serif"
+      }
+    }, x.querellante, x.archivado && /*#__PURE__*/React.createElement("span", {
+      style: {
+        marginLeft: 8,
+        fontSize: 10,
+        fontFamily: "DM Mono, monospace",
+        padding: "1px 6px",
+        borderRadius: 4,
+        background: "var(--surface2)",
+        color: "var(--muted)"
+      }
+    }, "ARCHIVADO")), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: "var(--muted)",
+        marginTop: 2
+      }
+    }, x.delito || "sin delito cargado", (x.imputados || []).length ? " · c/ " + (x.imputados || []).join(", ") : "", x.sac ? " · SAC " + x.sac : "")), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 10.5,
+        fontFamily: "DM Mono, monospace",
+        padding: "2px 8px",
+        borderRadius: 5,
+        border: "1px solid " + et.color,
+        color: et.color,
+        flexShrink: 0
+      }
+    }, et.label), /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: "var(--muted)",
+        fontSize: 12
+      }
+    }, abierta ? "▲" : "▼")), abierta && /*#__PURE__*/React.createElement("div", {
+      style: {
+        borderTop: "1px solid var(--border)"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        padding: "14px 18px",
+        background: riesgo95 ? "rgba(192,57,43,0.12)" : "var(--surface2)",
+        borderBottom: "1px solid var(--border)"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 12.5,
+        fontWeight: 700,
+        color: riesgo95 ? "#c0392b" : "var(--text)",
+        marginBottom: 6
+      }
+    }, "Art. 95 — Renuncia tácita"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: "var(--text)",
+        lineHeight: 1.65,
+        marginBottom: 9,
+        fontStyle: "italic"
+      }
+    }, "“", QUE_ART95, "”"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 18,
+        flexWrap: "wrap"
+      }
+    }, [["comparecioDebate", "Compareció a la primera audiencia"], ["conclusionesPresentadas", "Presentó conclusiones"]].map(([k, l]) => /*#__PURE__*/React.createElement("label", {
+      key: k,
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 7,
+        fontSize: 12.5,
+        color: "var(--text)",
+        cursor: "pointer"
+      }
+    }, /*#__PURE__*/React.createElement("input", {
+      type: "checkbox",
+      checked: !!x[k],
+      onChange: e => patch(x, {
+        [k]: e.target.checked
+      }, l + ": " + (e.target.checked ? "SÍ" : "NO")),
+      style: {
+        width: 15,
+        height: 15,
+        cursor: "pointer",
+        accentColor: "#27ae60"
+      }
+    }), l))), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 11,
+        color: "var(--muted)",
+        marginTop: 8
+      }
+    }, "No cumplir cualquiera de las dos hace perder la querella entera. No es un plazo: es la intervención.")), /*#__PURE__*/React.createElement("div", {
+      style: {
+        padding: "14px 18px"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 13,
+        fontWeight: 700,
+        color: "var(--text)",
+        marginBottom: 11
+      }
+    }, "Etapas y plazos"), QUE_HITOS.map(h => {
+      const v = vencHito(x, h);
+      const et2 = queEtapa(h.etapa);
+      return /*#__PURE__*/React.createElement("div", {
+        key: h.id,
+        style: {
+          padding: "11px 14px",
+          marginBottom: 7,
+          borderRadius: 9,
+          background: "var(--surface2)",
+          borderLeft: "3px solid " + (h.critico ? "#c0392b" : et2.color)
+        }
+      }, /*#__PURE__*/React.createElement("div", {
+        style: {
+          display: "flex",
+          alignItems: "baseline",
+          gap: 8,
+          flexWrap: "wrap"
+        }
+      }, /*#__PURE__*/React.createElement("span", {
+        style: {
+          fontSize: 13,
+          fontWeight: 700,
+          color: "var(--text)"
+        }
+      }, h.label), /*#__PURE__*/React.createElement("span", {
+        style: {
+          fontSize: 10.5,
+          fontFamily: "DM Mono, monospace",
+          color: et2.color
+        }
+      }, h.cita), h.dias && /*#__PURE__*/React.createElement("span", {
+        style: {
+          fontSize: 10,
+          fontFamily: "DM Mono, monospace",
+          padding: "1px 6px",
+          borderRadius: 4,
+          background: "var(--surface)",
+          color: "var(--muted)"
+        }
+      }, h.dias, " días hábiles")), /*#__PURE__*/React.createElement("div", {
+        style: {
+          fontSize: 11.5,
+          color: "var(--muted)",
+          marginTop: 4,
+          lineHeight: 1.6
+        }
+      }, h.ayuda), v && v.venc && /*#__PURE__*/React.createElement("div", {
+        style: {
+          marginTop: 7,
+          fontSize: 12.5,
+          color: "var(--text)"
+        }
+      }, "Desde ", fd(v.desde), v.porCedula ? " + 3 días hábiles de cédula" : "", " →", /*#__PURE__*/React.createElement("b", {
+        style: {
+          color: h.critico ? "#c0392b" : "var(--text)"
+        }
+      }, " vence ", fd(v.venc), " a las 10:00 con cargo")), h.id === "prueba" && /*#__PURE__*/React.createElement("div", {
+        style: {
+          marginTop: 8,
+          display: "flex",
+          gap: 16,
+          flexWrap: "wrap"
+        }
+      }, [["listaTestigos", "Lista de testigos y peritos con nombre, profesión y domicilio"], ["hechosTestigos", "Hechos sobre los que declaran los testigos nuevos"]].map(([k, l]) => /*#__PURE__*/React.createElement("label", {
+        key: k,
+        style: {
+          display: "flex",
+          alignItems: "center",
+          gap: 6,
+          fontSize: 11.5,
+          color: "var(--text)",
+          cursor: "pointer"
+        }
+      }, /*#__PURE__*/React.createElement("input", {
+        type: "checkbox",
+        checked: !!x[k],
+        onChange: e => patch(x, {
+          [k]: e.target.checked
+        }, l + ": " + (e.target.checked ? "SÍ" : "NO")),
+        style: {
+          width: 14,
+          height: 14,
+          cursor: "pointer",
+          accentColor: "#27ae60"
+        }
+      }), l))), h.id === "prueba" && !x.hechosTestigos && /*#__PURE__*/React.createElement("div", {
+        style: {
+          marginTop: 7,
+          padding: "7px 11px",
+          background: "rgba(192,57,43,0.12)",
+          borderRadius: 6,
+          fontSize: 11.5,
+          color: "var(--text)"
+        }
+      }, "Sin los hechos sobre los que declaran los testigos nuevos, el ofrecimiento es inadmisible aunque se presente en término."));
+    })), /*#__PURE__*/React.createElement("div", {
+      style: {
+        padding: "13px 18px",
+        borderTop: "1px solid var(--border)",
+        display: "flex",
+        gap: 8,
+        flexWrap: "wrap",
+        alignItems: "center"
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 12,
+        color: "var(--muted)"
+      }
+    }, "Etapa:"), /*#__PURE__*/React.createElement("select", {
+      value: x.etapa || "instruccion",
+      onChange: e => patch(x, {
+        etapa: e.target.value
+      }, "Pasa a " + queEtapa(e.target.value).label),
+      style: {
+        background: "var(--input-bg)",
+        border: "1.5px solid var(--border)",
+        borderRadius: 8,
+        padding: "6px 11px",
+        fontSize: 12.5,
+        color: "var(--text)",
+        outline: "none"
+      }
+    }, Object.keys(QUE_ETAPAS).map(k => /*#__PURE__*/React.createElement("option", {
+      key: k,
+      value: k
+    }, QUE_ETAPAS[k].label))), /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: () => {
+        setForm({
+          ...x,
+          imputados: x.imputados || []
+        });
+        setModalOpen(true);
+      }
+    }, "Editar datos"), !x.archivado && /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: () => {
+        if (confirm("¿Archivar la querella de " + x.querellante + "?")) patch(x, {
+          archivado: true
+        }, "Archivada.");
+      }
+    }, "Archivar"), x.archivado && /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: () => patch(x, {
+        archivado: false
+      }, "Devuelta a activas.")
+    }, "Devolver a activas")), /*#__PURE__*/React.createElement("div", {
+      style: {
+        padding: "13px 18px",
+        borderTop: "1px solid var(--border)"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 13,
+        fontWeight: 700,
+        color: "var(--text)",
+        marginBottom: 9
+      }
+    }, "Bitácora"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 8,
+        marginBottom: 9
+      }
+    }, /*#__PURE__*/React.createElement("input", {
+      value: nota[x.id] || "",
+      onChange: e => setNota(p => ({
+        ...p,
+        [x.id]: e.target.value
+      })),
+      onKeyDown: e => {
+        if (e.key === "Enter") addNota(x);
+      },
+      placeholder: "Anotar una gestión...",
+      style: {
+        flex: 1,
+        background: "var(--input-bg)",
+        border: "1.5px solid var(--border)",
+        borderRadius: 8,
+        padding: "7px 12px",
+        fontSize: 12.5,
+        color: "var(--text)",
+        outline: "none"
+      }
+    }), /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      onClick: () => addNota(x)
+    }, "Anotar")), /*#__PURE__*/React.createElement("div", {
+      style: {
+        maxHeight: 200,
+        overflowY: "auto",
+        display: "flex",
+        flexDirection: "column",
+        gap: 5
+      }
+    }, [...(x.bitacora || [])].reverse().map(b => /*#__PURE__*/React.createElement("div", {
+      key: b.id,
+      style: {
+        padding: "7px 12px",
+        background: "var(--surface2)",
+        borderRadius: 7,
+        fontSize: 12,
+        color: "var(--text)"
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: "var(--muted)",
+        fontFamily: "DM Mono, monospace",
+        fontSize: 10.5,
+        marginRight: 8
+      }
+    }, fd(b.fecha)), b.texto)), !(x.bitacora || []).length && /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: "var(--muted)",
+        fontStyle: "italic"
+      }
+    }, "Sin anotaciones")))));
+  }), /*#__PURE__*/React.createElement(Modal, {
+    open: modalOpen,
+    onClose: () => {
+      setModalOpen(false);
+      setForm({});
+    },
+    title: form.id ? "Editar querella" : "Nueva querella",
+    wide: true
+  }, /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "Querellante *",
+    value: form.querellante,
+    onChange: v => f("querellante", v),
+    required: true
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "DNI",
+    value: form.dni,
+    onChange: v => f("dni", v)
+  })), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "Delito",
+    value: form.delito,
+    onChange: v => f("delito", v)
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Domicilio",
+    value: form.domicilio,
+    onChange: v => f("domicilio", v)
+  })), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginBottom: 14
+    }
+  }, /*#__PURE__*/React.createElement("label", {
+    style: lbl
+  }, "Imputados (uno por línea)"), /*#__PURE__*/React.createElement("textarea", {
+    value: (form.imputados || []).join("\\n"),
+    onChange: e => f("imputados", e.target.value.split("\\n").filter(Boolean)),
+    rows: 2,
+    style: {
+      width: "100%",
+      background: "var(--input-bg)",
+      border: "1.5px solid var(--border)",
+      borderRadius: 8,
+      padding: "8px 12px",
+      fontSize: 13,
+      color: "var(--text)",
+      outline: "none",
+      resize: "vertical"
+    }
+  })), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "SAC",
+    value: form.sac,
+    onChange: v => f("sac", v)
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Carátula",
+    value: form.caratula,
+    onChange: v => f("caratula", v)
+  })), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "Fiscalía",
+    value: form.fiscalia,
+    onChange: v => f("fiscalia", v),
+    placeholder: "Fiscalía de Segundo Turno"
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Tribunal (en cámara)",
+    value: form.tribunal,
+    onChange: v => f("tribunal", v)
+  })), /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: "11px 14px",
+      background: "var(--surface2)",
+      borderRadius: 9,
+      marginBottom: 14
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11.5,
+      color: "var(--muted)",
+      lineHeight: 1.6,
+      marginBottom: 9
+    }
+  }, "Marcá “por cédula” cuando el proveído se notificó por cédula digital: ahí el plazo suma 3 días hábiles."), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "Fecha de la instancia (art. 91)",
+    value: form.fechaInstancia,
+    onChange: v => f("fechaInstancia", v),
+    type: "date"
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Fecha de la citación a juicio (art. 361)",
+    value: form.fechaCitacion,
+    onChange: v => f("fechaCitacion", v),
+    type: "date"
+  })), /*#__PURE__*/React.createElement("label", {
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 7,
+      fontSize: 12.5,
+      color: "var(--text)",
+      cursor: "pointer",
+      marginBottom: 12
+    }
+  }, /*#__PURE__*/React.createElement("input", {
+    type: "checkbox",
+    checked: !!form.citacionPorCedula,
+    onChange: e => f("citacionPorCedula", e.target.checked),
+    style: {
+      width: 15,
+      height: 15,
+      cursor: "pointer",
+      accentColor: "var(--gold)"
+    }
+  }), "La citación a juicio se notificó por cédula digital"), /*#__PURE__*/React.createElement(Input, {
+    label: "Fecha de la notificación para ofrecer prueba (art. 363)",
+    value: form.fechaNotifPrueba,
+    onChange: v => f("fechaNotifPrueba", v),
+    type: "date"
+  }), /*#__PURE__*/React.createElement("label", {
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 7,
+      fontSize: 12.5,
+      color: "var(--text)",
+      cursor: "pointer"
+    }
+  }, /*#__PURE__*/React.createElement("input", {
+    type: "checkbox",
+    checked: !!form.pruebaPorCedula,
+    onChange: e => f("pruebaPorCedula", e.target.checked),
+    style: {
+      width: 15,
+      height: 15,
+      cursor: "pointer",
+      accentColor: "var(--gold)"
+    }
+  }), "La notificación para ofrecer prueba fue por cédula digital")), /*#__PURE__*/React.createElement(Input, {
+    label: "Fecha de la primera audiencia de debate",
+    value: form.fechaDebate,
+    onChange: v => f("fechaDebate", v),
+    type: "date"
+  }), /*#__PURE__*/React.createElement(Textarea, {
+    label: "Notas",
+    value: form.notas,
+    onChange: v => f("notas", v),
+    rows: 2
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 10,
+      justifyContent: "flex-end",
+      marginTop: 4
+    }
+  }, /*#__PURE__*/React.createElement(Btn, {
+    variant: "ghost",
+    onClick: () => {
+      setModalOpen(false);
+      setForm({});
+    }
+  }, "Cancelar"), /*#__PURE__*/React.createElement(Btn, {
+    onClick: guardar,
+    disabled: saving
+  }, saving ? "Guardando..." : form.id ? "Guardar cambios" : "Cargar querella"))));
 }
 
 // ═════════════════════════════════════════════════════════
@@ -6217,6 +7245,38 @@ function InternacionesView({
   const desarchivar = i => patch(i, {
     archivado: false
   }, "Devuelta a activas.");
+
+  // SEPTIEMBRE1 — Error de carga. Elimina de verdad SOLO si la internación no
+  // tiene historia: sirve para el duplicado que se acaba de crear. Si ya tiene
+  // bitácora o escrito presentado, marca en vez de borrar — ahí el borrado
+  // perdería trabajo real y no tiene vuelta atrás.
+  const tieneHistoria = i => (i.bitacora || []).length > 1 || !!i.fechaEscrito || i.estado === "seguimiento" || i.estado === "cerrada" || !!i.acuseEnviado;
+  const errorDeCarga = async i => {
+    if (tieneHistoria(i)) {
+      const ape = String(i.paciente || "").trim();
+      const esc = prompt("Esta internación ya tiene movimientos cargados, así que NO se elimina: queda marcada como error de carga y desaparece del listado y del panel del dashboard.\n\n" + "Para confirmar, escribí el nombre tal como figura:\n" + ape);
+      if (esc === null) return;
+      if (String(esc).trim().toUpperCase() !== ape.toUpperCase()) {
+        toast("El nombre no coincide. No se hizo nada.", "warn");
+        return;
+      }
+      await patch(i, {
+        archivado: true,
+        estado: "cerrada",
+        motivoCierre: "Error de carga"
+      }, "Marcada como error de carga.");
+      toast("Marcada como error de carga");
+      return;
+    }
+    if (!confirm("¿Estás segura?\n\nSe va a ELIMINAR la internación de " + i.paciente + ".\nNo tiene movimientos cargados, así que no se pierde trabajo, pero la eliminación no tiene vuelta atrás.")) return;
+    try {
+      await api.delete("internaciones", i.id);
+      await reload("internaciones");
+      toast("Internación eliminada");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
   const reiniciarComputo = i => {
     const nueva = prompt("Nueva fecha de inicio del cómputo (AAAA-MM-DD).\n\nUsalo cuando el paciente se retiró sin autorización y después volvió a quedar internado.", today());
     if (!nueva || !/^\d{4}-\d{2}-\d{2}$/.test(nueva)) {
@@ -6572,7 +7632,11 @@ function InternacionesView({
       small: true,
       variant: "ghost",
       onClick: () => reiniciarComputo(i)
-    }, "Reiniciar cómputo"), i.estado !== "cerrada" && /*#__PURE__*/React.createElement(Btn, {
+    }, "Reiniciar cómputo"), /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: () => errorDeCarga(i)
+    }, "Error de carga"), i.estado !== "cerrada" && /*#__PURE__*/React.createElement(Btn, {
       small: true,
       onClick: () => presentarEscrito(i)
     }, "Registrar escrito presentado"), i.estado !== "cerrada" && /*#__PURE__*/React.createElement(Btn, {
@@ -6900,6 +7964,15 @@ function InternacionesView({
     label: "SAC (si ya tiene)",
     value: form.sac,
     onChange: v => f("sac", v)
+  })), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "Fecha en que se presentó el escrito",
+    value: form.fechaEscrito,
+    onChange: v => f("fechaEscrito", v),
+    type: "date"
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Carátula (si ya tiene)",
+    value: form.caratula,
+    onChange: v => f("caratula", v)
   })), /*#__PURE__*/React.createElement(Textarea, {
     label: "Cita textual del certificado (va entre comillas en el escrito)",
     value: form.certificadoTexto,
@@ -12491,6 +13564,7 @@ const ENTIDAD_LABEL = {
   vistas: "vistas",
   patrocinios: "patrocinios",
   internaciones: "internaciones",
+  querellas: "querellas",
   escritos: "escritos",
   vlGlobal: "videollamadas",
   inhabiles: "días inhábiles",
@@ -12654,6 +13728,9 @@ function App() {
   const [loadStatus, setLoadStatus] = useState("Conectando con Google Sheets...");
   const [fallas, setFallas] = useState({});
   const [informeVisto, setInformeVisto] = useState(false);
+  // Se decide UNA vez, cuando terminan de llegar los datos. Si se recalculara,
+  // tildar el ultimo pendiente cerraria el informe de golpe.
+  const [hayPendientes, setHayPendientes] = useState(false);
   const [reintentando, setReintentando] = useState(false);
   const [toasts, setToasts] = useState([]);
   const [modal, setModal] = useState(null);
@@ -12701,7 +13778,7 @@ function App() {
   // guardada y queda anotada la falla para avisar arriba de todo.
   const loadAll = useCallback(async () => {
     setLoading(true);
-    const entities = ["presos", "tareas", "novedades", "vistas", "patrocinios", "internaciones", "escritos", "vlGlobal", "inhabiles", "sugerencias"];
+    const entities = ["presos", "tareas", "novedades", "vistas", "patrocinios", "internaciones", "querellas", "escritos", "vlGlobal", "inhabiles", "sugerencias"];
     const newData = {};
     const nuevasFallas = {};
     for (const entity of entities) {
@@ -12722,6 +13799,7 @@ function App() {
     }
     setData(newData);
     setFallas(nuevasFallas);
+    setHayPendientes(recolectarPendientes(newData, cfg).length > 0);
     try {
       const cf = await api.getConfig();
       setCfg(cf || {});
@@ -12868,9 +13946,10 @@ function App() {
     view: view,
     setView: setView,
     data: data
-  }), !informeVisto && recolectarPendientes(data, cfg).length > 0 && /*#__PURE__*/React.createElement(InformeApertura, {
+  }), !informeVisto && hayPendientes && /*#__PURE__*/React.createElement(InformeApertura, {
     data: data,
     cfg: cfg,
+    reload: reload,
     onIr: (vista, id) => {
       setInformeVisto(true);
       irA(vista, id);
@@ -12927,6 +14006,11 @@ function App() {
     reload: reload,
     cfg: cfg,
     foco: focusItem?.vista === "internaciones" ? focusItem.id : null,
+    limpiarFoco: limpiarFoco
+  }), view === "querellas" && /*#__PURE__*/React.createElement(QuerellasView, {
+    data: data,
+    reload: reload,
+    foco: focusItem?.vista === "querellas" ? focusItem.id : null,
     limpiarFoco: limpiarFoco
   }), view === "novedades" && /*#__PURE__*/React.createElement(NovedadesView, {
     data: data,
