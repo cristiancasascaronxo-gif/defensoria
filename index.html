@@ -1334,6 +1334,27 @@ const convertirTipo = texto => {
 
 // ── CLASIFICACION DE ESTADO DE LIBERTAD (por badges) ──────
 const BADGES_PRIVADO = ["s_detenido", "s_domicil", "pris_prev"];
+
+// DICIEMBRE1 — Egreso del imputado. Con sentencia firme el legajo de ejecución
+// se remite a Villa María y la Defensoría de Bell Ville deja de intervenir;
+// con sobreseimiento, absolución o extinción la causa termina. En los dos casos
+// el imputado deja de contar en TODA estadística de causas en trámite.
+// Este es el único criterio de "activo": usarlo en todo contador nuevo.
+const EGRESOS = {
+  ejecucion: {
+    label: "Remitido a ejecución",
+    corto: "REMITIDO A EJECUCIÓN",
+    color: "#2c3e50"
+  },
+  concluida: {
+    label: "Concluida",
+    corto: "CONCLUIDA",
+    color: "#7f8c8d"
+  }
+};
+const MOTIVOS_CONCLUSION = ["Sobreseimiento", "Absolución", "Extinción de la acción penal"];
+const presoActivo = p => !p.egreso && !p.archivado;
+const presosActivos = arr => (arr || []).filter(presoActivo);
 // PATRONUS7 — #SinClasificar es un chip VIRTUAL: no se guarda en el Sheet ni
 // se puede asignar. Lista a los que no tienen ningun badge de estado de
 // libertad, que es el mismo calculo que ya muestra el dashboard.
@@ -1355,7 +1376,7 @@ const contarEstados = presos => {
     up: 0,
     domiciliaria: 0
   };
-  (presos || []).filter(p => !p.archivado).forEach(p => {
+  presosActivos(presos).forEach(p => {
     const e = estadoLibertad(p);
     out[e]++;
     if (e === "privado") {
@@ -1727,6 +1748,10 @@ const NAV = [{
   icon: "⊙",
   label: "Patrocinios"
 }, {
+  id: "mediaciones",
+  icon: "⇄",
+  label: "Mediaciones"
+}, {
   id: "internaciones",
   icon: "✚",
   label: "Internaciones"
@@ -1745,14 +1770,15 @@ function Sidebar({
   data
 }) {
   const badges = {
-    presos: data.presos?.length || 0,
-    tareas: data.tareas?.filter(t => t.estado !== "completada").length || 0,
-    vistas: data.vistas?.filter(v => v.estado === "pendiente").length || 0,
-    escritos: data.escritos?.filter(e => e.status === "en_proceso").length || 0,
-    videollamadas: data.vlGlobal?.filter(v => v.estado === "pendiente" || v.estado === "confirmado").length || 0,
+    presos: presosActivos(data.presos).length,
+    tareas: data.tareas?.filter(t => !t.archivado && t.estado !== "completada").length || 0,
+    vistas: data.vistas?.filter(v => !v.archivado && v.estado === "pendiente").length || 0,
+    escritos: data.escritos?.filter(e => !e.archivado && e.status === "en_proceso").length || 0,
+    videollamadas: data.vlGlobal?.filter(v => !v.archivado && (v.estado === "pendiente" || v.estado === "confirmado")).length || 0,
     sugerencias: data.sugerencias?.filter(s => !s.visto).length || 0,
     internaciones: data.internaciones?.filter(i => !i.archivado && i.estado !== "cerrada").length || 0,
-    querellas: data.querellas?.filter(x => !x.archivado).length || 0
+    querellas: data.querellas?.filter(x => !x.archivado).length || 0,
+    mediaciones: data.mediaciones?.filter(m => !m.archivado && (m.estado || "en_curso") === "en_curso").length || 0
   };
   return /*#__PURE__*/React.createElement("div", {
     style: {
@@ -1978,9 +2004,15 @@ function Dashboard({
       const s = scoreDe(p, [[60, p.nombre, null], [70, p.dni, "DNI"], [55, p.expediente, "expediente"], [30, tiposTxt, "tipo"], [30, p.tipoOriginal, "tipo"], [25, p.contraparte, "contraparte"], [15, p.notas, "notas"]], p.vinculadas);
       if (s) push(p.archivado ? s[0] - 15 : s[0], p.archivado ? "PATROCINIO · ARCHIVADO" : "PATROCINIO", p.archivado ? "var(--muted)" : ESC_COLOR[String(p.escritorio || "1")], p.nombre, (tiposTxt || "") + (p.expediente ? " · Exp. " + p.expediente : "") + " · " + escLabelCorto(p.escritorio, cfg), s[1], () => irA("patrocinios", p.id));
     });
-    noArch(data.presos).forEach(p => {
+    (data.mediaciones || []).forEach(m => {
+      const s = scoreDe(m, [[60, m.solicitante, null], [70, m.dniSolicitante, "DNI"], [50, m.contraparte, "contraparte"], [60, m.dniContraparte, "DNI contraparte"], [45, m.expediente, "expediente"]]);
+      if (s) push(m.archivado ? s[0] - 15 : s[0], m.archivado ? "MEDIACIÓN · ARCHIVADO" : "MEDIACIÓN", m.archivado ? "var(--muted)" : ESC_COLOR[String(m.escritorio)] || "var(--muted)", medTitulo(m), medEstado(m.estado).label, s[1], () => irA("mediaciones", m.id));
+    });
+    // Los egresados siguen apareciendo por apellido, con su etiqueta y más abajo
+    (data.presos || []).forEach(p => {
       const s = scoreDe(p, [[60, p.nombre, null], [70, p.dni, "DNI"], [65, p.sac, "SAC"], [30, p.delito, "delito"], [20, p.juzgado, "juzgado"], [15, p.situacionActual, "situación"]]);
-      if (s) push(s[0], "IMPUTADO", "var(--accent)", p.nombre, (p.delito || "") + (p.sac ? " · SAC " + p.sac : ""), s[1], () => irA("presos", p.id));
+      const eg = p.egreso && EGRESOS[p.egreso];
+      if (s) push(eg ? s[0] - 15 : s[0], eg ? "IMPUTADO · " + eg.corto : "IMPUTADO", eg ? "var(--muted)" : "var(--accent)", p.nombre, (p.delito || "") + (p.sac ? " · SAC " + p.sac : ""), s[1], () => irA("presos", p.id));
     });
     noArch(data.tareas).forEach(t => {
       const s = scoreDe(t, [[50, t.titulo, null], [45, t.imputado, "imputado"], [55, t.sac, "SAC"], [15, t.notas, "notas"]]);
@@ -2394,7 +2426,7 @@ function Dashboard({
     }
   }, /*#__PURE__*/React.createElement(StatCard, {
     label: "Imputados",
-    value: noArch(data.presos).length,
+    value: presosActivos(data.presos).length,
     sub: est.privado + " privados de libertad · " + est.libre + " en libertad" + (est.sin ? " · " + est.sin + " sin clasificar" : ""),
     onClick: () => setView("presos")
   }), /*#__PURE__*/React.createElement(StatCard, {
@@ -2951,6 +2983,11 @@ function PresosView({
   const {
     toast
   } = useApp();
+  const [tabEgreso, setTabEgreso] = useState("activos"); // DICIEMBRE1
+  const [egresoOpen, setEgresoOpen] = useState(null); // { preso, tipo }
+  const [motivoConcl, setMotivoConcl] = useState(MOTIVOS_CONCLUSION[0]);
+  const [cerrarPend, setCerrarPend] = useState(true);
+  const [egresando, setEgresando] = useState(false);
   const [activeFilters, setActiveFilters] = useState([]); // hashtag filter — array of badge ids
   const [search, setSearch] = useState("");
   const [expanded, setExpanded] = useState(null); // id of expanded card
@@ -2958,10 +2995,10 @@ function PresosView({
   const [form, setForm] = useState({});
   const [saving, setSaving] = useState(false);
   const allBadges = ALL_BADGE_GROUPS.flatMap(g => g.badges);
-  const sinClasifCount = (data.presos || []).filter(p => !p.archivado && estadoLibertad(p) === "sin").length;
-
+  const sinClasifCount = presosActivos(data.presos).filter(p => estadoLibertad(p) === "sin").length;
+  const egresados = (data.presos || []).filter(p => p.egreso);
   // Filter: search + hashtag filters (AND logic — must have ALL selected)
-  let list = data.presos || [];
+  let list = tabEgreso === "egresados" ? egresados : presosActivos(data.presos);
   if (search) list = list.filter(p => String(p.nombre || "").toLowerCase().includes(search.toLowerCase()) || String(p.sac || "").includes(search) || String(p.delito || "").toLowerCase().includes(search.toLowerCase()));
   if (activeFilters.includes(SIN_CLASIF_ID)) {
     // Excluyente por definicion: combinarlo con otro estado de libertad daria cero
@@ -2973,6 +3010,110 @@ function PresosView({
   }
   const focoItem = foco ? (data.presos || []).find(p => String(p.id) === String(foco)) : null;
   if (focoItem) list = [focoItem];
+
+  // ── Egreso (DICIEMBRE1) ──
+  // Lo pendiente se vincula por SAC o por nombre exacto del imputado.
+  const mismoSac = (a, b) => {
+    const x = String(a || "").replace(/\D/g, ""),
+      y = String(b || "").replace(/\D/g, "");
+    return !!x && x === y;
+  };
+  const delImputado = (p, item, campoNombre) => mismoSac(item.sac, p.sac) || String(item[campoNombre] || "").trim().toUpperCase() !== "" && String(item[campoNombre] || "").trim().toUpperCase() === String(p.nombre || "").trim().toUpperCase();
+  const pendientesDe = p => ({
+    tareas: (data.tareas || []).filter(t => !t.archivado && t.estado !== "completada" && delImputado(p, t, "imputado")),
+    vistas: (data.vistas || []).filter(v => !v.archivado && v.estado === "pendiente" && delImputado(p, v, "imputado")),
+    escritos: (data.escritos || []).filter(e => !e.archivado && e.status === "en_proceso" && delImputado(p, e, "imputado")),
+    videollamadas: (data.vlGlobal || []).filter(v => !v.archivado && (v.estado === "pendiente" || v.estado === "confirmado") && delImputado(p, v, "nombre"))
+  });
+  const totalPend = pd => pd.tareas.length + pd.vistas.length + pd.escritos.length + pd.videollamadas.length;
+  const abrirEgreso = (p, tipo, e) => {
+    e && e.stopPropagation();
+    setMotivoConcl(MOTIVOS_CONCLUSION[0]);
+    setCerrarPend(true);
+    setEgresoOpen({
+      preso: p,
+      tipo
+    });
+  };
+  const confirmarEgreso = async () => {
+    const {
+      preso: p,
+      tipo
+    } = egresoOpen;
+    const motivo = tipo === "ejecucion" ? "Sentencia firme — legajo remitido a Villa María" : motivoConcl;
+    setEgresando(true);
+    try {
+      const hist = [...(p.historialEgreso || []), {
+        fecha: today(),
+        accion: tipo,
+        motivo
+      }];
+      await api.update("presos", p.id, {
+        ...p,
+        egreso: tipo,
+        fechaEgreso: today(),
+        motivoEgreso: motivo,
+        historialEgreso: hist
+      });
+
+      // Lo pendiente se archiva, no se borra ni se marca como hecho: no se hizo.
+      // Las videollamadas además pasan a canceladas, porque ya no van a ocurrir.
+      if (cerrarPend) {
+        const pd = pendientesDe(p);
+        const nota = " [Cerrado al egresar el imputado " + fd(today()) + "]";
+        for (const t of pd.tareas) await api.update("tareas", t.id, {
+          ...t,
+          archivado: true,
+          notas: (t.notas || "") + nota
+        });
+        for (const v of pd.vistas) await api.update("vistas", v.id, {
+          ...v,
+          archivado: true,
+          observacion: (v.observacion || "") + nota
+        });
+        for (const x of pd.escritos) await api.update("escritos", x.id, {
+          ...x,
+          archivado: true,
+          descripcion: (x.descripcion || "") + nota
+        });
+        for (const v of pd.videollamadas) await api.update("vlGlobal", v.id, {
+          ...v,
+          estado: "cancelado",
+          archivado: true,
+          notas: (v.notas || "") + nota
+        });
+        if (totalPend(pd)) await Promise.all(["tareas", "vistas", "escritos", "vlGlobal"].map(x => reload(x)));
+      }
+      await reload("presos");
+      setEgresoOpen(null);
+      toast(p.nombre + ": " + EGRESOS[tipo].label.toLowerCase());
+    } catch (e) {
+      toast(e.message, "error");
+    }
+    setEgresando(false);
+  };
+  const reactivar = async (p, e) => {
+    e && e.stopPropagation();
+    if (!confirm("¿Reactivar a " + p.nombre + "?\n\nVuelve a la lista de imputados activos y a todos los contadores. " + "Usalo si la causa se reabrió (casación, revisión) o si el egreso fue un error.\n\n" + "Lo pendiente que se archivó al egresar NO vuelve solo: revisalo en cada sección.")) return;
+    try {
+      const hist = [...(p.historialEgreso || []), {
+        fecha: today(),
+        accion: "reactivado",
+        motivo: "Vuelve a activos"
+      }];
+      await api.update("presos", p.id, {
+        ...p,
+        egreso: "",
+        fechaEgreso: "",
+        motivoEgreso: "",
+        historialEgreso: hist
+      });
+      await reload("presos");
+      toast(p.nombre + " reactivado");
+    } catch (er) {
+      toast(er.message, "error");
+    }
+  };
   const idsLibertad = LIBERTAD_BADGES.map(b => b.id).concat(["pris_prev"]);
   const toggleFilter = bid => setActiveFilters(prev => {
     if (prev.includes(bid)) return prev.filter(x => x !== bid);
@@ -3071,7 +3212,36 @@ function PresosView({
   }, "+ Nuevo imputado")), focoItem && /*#__PURE__*/React.createElement(FocoBanner, {
     nombre: focoItem.nombre,
     onClear: limpiarFoco
-  }), /*#__PURE__*/React.createElement("input", {
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 8,
+      marginBottom: 14,
+      alignItems: "center",
+      flexWrap: "wrap"
+    }
+  }, [["activos", "Activos (" + presosActivos(data.presos).length + ")"], ["egresados", "Egresados (" + egresados.length + ")"]].map(([v, l]) => /*#__PURE__*/React.createElement("button", {
+    key: v,
+    onClick: () => {
+      setTabEgreso(v);
+      setExpanded(null);
+    },
+    style: {
+      padding: "6px 14px",
+      borderRadius: 8,
+      fontSize: 12.5,
+      cursor: "pointer",
+      border: "1.5px solid " + (tabEgreso === v ? "var(--gold)" : "var(--border)"),
+      background: tabEgreso === v ? "rgba(212,175,55,0.12)" : "transparent",
+      color: tabEgreso === v ? "var(--gold)" : "var(--muted)",
+      fontWeight: tabEgreso === v ? 700 : 400
+    }
+  }, l)), tabEgreso === "egresados" && /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 11.5,
+      color: "var(--muted)"
+    }
+  }, "Remitidos a ejecución o con causa concluida. No cuentan en ninguna estadística.")), /*#__PURE__*/React.createElement("input", {
     value: search,
     onChange: e => setSearch(e.target.value),
     placeholder: "Buscar por nombre, SAC, delito...",
@@ -3238,7 +3408,19 @@ function PresosView({
         fontWeight: 700,
         color: "var(--text)"
       }
-    }, p.nombre), /*#__PURE__*/React.createElement("span", {
+    }, p.nombre), p.egreso && EGRESOS[p.egreso] && /*#__PURE__*/React.createElement("span", {
+      title: p.motivoEgreso || "",
+      style: {
+        fontSize: 9.5,
+        fontFamily: "DM Mono, monospace",
+        fontWeight: 700,
+        padding: "2px 7px",
+        borderRadius: 4,
+        background: EGRESOS[p.egreso].color,
+        color: "#fff",
+        letterSpacing: "0.04em"
+      }
+    }, EGRESOS[p.egreso].corto, p.fechaEgreso ? " · " + fd(p.fechaEgreso) : ""), /*#__PURE__*/React.createElement("span", {
       style: {
         fontSize: 11,
         color: "var(--muted)",
@@ -3461,16 +3643,40 @@ function PresosView({
         textTransform: "uppercase",
         fontSize: 10
       }
-    }, "Notas: "), p.notas), /*#__PURE__*/React.createElement("div", {
+    }, "Notas: "), p.notas), p.egreso && /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginTop: 10,
+        padding: "9px 13px",
+        background: "var(--surface)",
+        borderRadius: 8,
+        borderLeft: "3px solid " + ((EGRESOS[p.egreso] || {}).color || "var(--muted)"),
+        fontSize: 12.5,
+        color: "var(--text)"
+      }
+    }, /*#__PURE__*/React.createElement("b", null, (EGRESOS[p.egreso] || {}).label), p.fechaEgreso ? " el " + fd(p.fechaEgreso) : "", p.motivoEgreso ? " — " + p.motivoEgreso : ""), /*#__PURE__*/React.createElement("div", {
       style: {
         marginTop: 12,
         display: "flex",
-        gap: 8
-      }
+        gap: 8,
+        flexWrap: "wrap"
+      },
+      onClick: e => e.stopPropagation()
     }, /*#__PURE__*/React.createElement(Btn, {
       small: true,
       onClick: e => openEdit(p, e)
-    }, "✏ Editar completo"))));
+    }, "✏ Editar completo"), !p.egreso && /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: e => abrirEgreso(p, "ejecucion", e)
+    }, "Remitir a ejecución"), !p.egreso && /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: e => abrirEgreso(p, "concluida", e)
+    }, "Concluida"), p.egreso && /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: e => reactivar(p, e)
+    }, "Reactivar"))));
   }), !list.length && /*#__PURE__*/React.createElement("div", {
     style: {
       textAlign: "center",
@@ -3478,7 +3684,7 @@ function PresosView({
       color: "var(--muted)",
       fontSize: 14
     }
-  }, activeFilters.length > 0 ? "Ningún imputado tiene todos los hashtags seleccionados" : "No hay imputados cargados")), /*#__PURE__*/React.createElement(Modal, {
+  }, activeFilters.length > 0 ? "Ningún imputado tiene todos los hashtags seleccionados" : tabEgreso === "egresados" ? "Todavía no hay egresados" : "No hay imputados cargados")), /*#__PURE__*/React.createElement(Modal, {
     open: modalOpen,
     onClose: () => setModalOpen(false),
     title: form.id ? "Editar imputado" : "Nuevo imputado",
@@ -3605,7 +3811,141 @@ function PresosView({
   }, "Cancelar"), /*#__PURE__*/React.createElement(Btn, {
     onClick: save,
     disabled: saving
-  }, saving ? "Guardando..." : form.id ? "Guardar cambios" : "Crear imputado"))));
+  }, saving ? "Guardando..." : form.id ? "Guardar cambios" : "Crear imputado"))), egresoOpen && (() => {
+    const {
+      preso: p,
+      tipo
+    } = egresoOpen;
+    const eg = EGRESOS[tipo];
+    const pd = pendientesDe(p);
+    const n = totalPend(pd);
+    const fila = (titulo, items, texto) => items.length > 0 && /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginBottom: 7
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 11,
+        fontFamily: "DM Mono, monospace",
+        textTransform: "uppercase",
+        color: "var(--muted)",
+        marginBottom: 3
+      }
+    }, titulo, " (", items.length, ")"), items.map(x => /*#__PURE__*/React.createElement("div", {
+      key: x.id,
+      style: {
+        fontSize: 12.5,
+        color: "var(--text)",
+        paddingLeft: 8
+      }
+    }, "· ", texto(x))));
+    return /*#__PURE__*/React.createElement(Modal, {
+      open: true,
+      onClose: () => !egresando && setEgresoOpen(null),
+      title: eg.label + ": " + p.nombre
+    }, tipo === "ejecucion" ? /*#__PURE__*/React.createElement("div", {
+      style: {
+        padding: "12px 15px",
+        background: "rgba(192,57,43,0.10)",
+        border: "1.5px solid #c0392b",
+        borderRadius: 9,
+        fontSize: 13,
+        color: "var(--text)",
+        lineHeight: 1.6,
+        marginBottom: 14
+      }
+    }, /*#__PURE__*/React.createElement("b", null, "¿La sentencia está firme?"), /*#__PURE__*/React.createElement("br", null), "Si hay un recurso pendiente, la causa sigue siendo de esta Defensoría y no corresponde remitir. Con la sentencia firme, el legajo va a Villa María y el imputado deja de contar en todas las estadísticas.") : /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginBottom: 14
+      }
+    }, /*#__PURE__*/React.createElement("label", {
+      style: {
+        display: "block",
+        fontSize: 10,
+        fontFamily: "DM Mono, monospace",
+        textTransform: "uppercase",
+        letterSpacing: "0.07em",
+        color: "var(--muted)",
+        marginBottom: 5
+      }
+    }, "Motivo"), /*#__PURE__*/React.createElement("select", {
+      value: motivoConcl,
+      onChange: e => setMotivoConcl(e.target.value),
+      style: {
+        width: "100%",
+        background: "var(--input-bg)",
+        border: "1.5px solid var(--border)",
+        borderRadius: 8,
+        padding: "8px 12px",
+        fontSize: 13,
+        color: "var(--text)",
+        outline: "none"
+      }
+    }, MOTIVOS_CONCLUSION.map(m => /*#__PURE__*/React.createElement("option", {
+      key: m,
+      value: m
+    }, m)))), n > 0 ? /*#__PURE__*/React.createElement("div", {
+      style: {
+        padding: "12px 15px",
+        background: "var(--surface2)",
+        borderRadius: 9,
+        marginBottom: 14
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 13,
+        fontWeight: 700,
+        color: "var(--text)",
+        marginBottom: 9
+      }
+    }, "Tiene ", n, " cosa", n > 1 ? "s" : "", " pendiente", n > 1 ? "s" : ""), fila("Videollamadas", pd.videollamadas, v => (v.fecha ? fd(v.fecha) + " " : "") + (v.hora || "") + (v.unidad ? " · " + v.unidad : "")), fila("Vistas", pd.vistas, v => (v.titulo || "Vista") + (v.fechaVencimiento ? " · vence " + fd(v.fechaVencimiento) : "")), fila("Tareas", pd.tareas, t => (t.titulo || "Tarea") + (t.vencimiento ? " · " + fd(t.vencimiento) : "")), fila("Escritos en proceso", pd.escritos, x => x.titulo || x.tipo || "Escrito"), /*#__PURE__*/React.createElement("label", {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 8,
+        fontSize: 12.5,
+        color: "var(--text)",
+        cursor: "pointer",
+        marginTop: 10
+      }
+    }, /*#__PURE__*/React.createElement("input", {
+      type: "checkbox",
+      checked: cerrarPend,
+      onChange: e => setCerrarPend(e.target.checked),
+      style: {
+        width: 15,
+        height: 15,
+        cursor: "pointer",
+        accentColor: "var(--gold)"
+      }
+    }), "Cerrar todo esto en el mismo paso"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 11,
+        color: "var(--muted)",
+        marginTop: 6,
+        lineHeight: 1.55
+      }
+    }, "Se archiva con una nota, no se borra ni se marca como hecho. Las videollamadas quedan canceladas.")) : /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 12.5,
+        color: "var(--muted)",
+        marginBottom: 14
+      }
+    }, "No tiene videollamadas, vistas, tareas ni escritos pendientes."), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 10,
+        justifyContent: "flex-end"
+      }
+    }, /*#__PURE__*/React.createElement(Btn, {
+      variant: "ghost",
+      onClick: () => setEgresoOpen(null),
+      disabled: egresando
+    }, "Cancelar"), /*#__PURE__*/React.createElement(Btn, {
+      onClick: confirmarEgreso,
+      disabled: egresando
+    }, egresando ? "Guardando..." : tipo === "ejecucion" ? "Sí, está firme: remitir" : "Marcar concluida")));
+  })());
 }
 
 // ─────────────────────────────────────────────────────────
@@ -5015,7 +5355,8 @@ function VideollamadasView({
   };
 
   // Solicitud helpers
-  const presosFiltered = (data.presos || []).filter(p => {
+  // Un egresado ya no es de esta Defensoría: no se le piden videollamadas
+  const presosFiltered = presosActivos(data.presos).filter(p => {
     if (!solSearch) return true;
     const s = solSearch.toLowerCase();
     return String(p.nombre || "").toLowerCase().includes(s) || String(p.sac || "").includes(solSearch);
@@ -5739,6 +6080,11 @@ const RUBROS = {
     label: "Querella",
     icono: "§",
     color: "#16a085"
+  },
+  mediacion: {
+    label: "Mediación",
+    icono: "⇄",
+    color: "#8e44ad"
   }
 };
 
@@ -5827,6 +6173,20 @@ const recolectarPendientes = (data, cfg) => {
     detalle: v.hora ? "A las " + v.hora : "",
     extra: v.estado === "confirmado" ? "Confirmada" : "Sin confirmar"
   }));
+
+  // Mediaciones: audiencias agendadas
+  (data.mediaciones || []).filter(m => !m.archivado && (m.estado || "en_curso") === "en_curso").forEach(m => {
+    (m.audiencias || []).filter(a => soloFecha(a.fecha) >= today()).forEach(a => push({
+      rubro: "mediacion",
+      id: m.id,
+      vista: "mediaciones",
+      titulo: "Audiencia de mediación",
+      quien: medTitulo(m),
+      fecha: a.fecha,
+      detalle: a.hora ? "A las " + a.hora : "",
+      extra: a.lugar || ""
+    }));
+  });
 
   // Querellas: plazos del CPP, con la demora de la cedula digital si aplica
   (data.querellas || []).filter(x => !x.archivado && x.etapa !== "terminada").forEach(x => {
@@ -6251,6 +6611,1037 @@ function InformeApertura({
   }, /*#__PURE__*/React.createElement(Btn, {
     onClick: onCerrar
   }, "Entendido, ir al sistema")))));
+}
+
+// ═════════════════════════════════════════════════════════
+// MEDIACIONES (DICIEMBRE2)
+// Registro simple de quién lleva cada mediación. NO cuenta para el balance
+// de patrocinios: tiene su propio contador. Si se convierte en patrocinio,
+// queda en el mismo escritorio y recién ahí entra al balance.
+// ═════════════════════════════════════════════════════════
+
+const MED_RESULTADOS = {
+  acuerdo: {
+    label: "Acuerdo",
+    color: "#27ae60"
+  },
+  sin_acuerdo: {
+    label: "Sin acuerdo",
+    color: "#c0392b"
+  },
+  incomparecencia: {
+    label: "Incomparecencia",
+    color: "#e67e22"
+  },
+  desistida: {
+    label: "Desistida",
+    color: "#7f8c8d"
+  }
+};
+const MED_ESTADOS = {
+  en_curso: {
+    label: "En curso",
+    color: "#2980b9"
+  },
+  cerrada: {
+    label: "Cerrada",
+    color: "#7f8c8d"
+  },
+  convertida: {
+    label: "Pasó a patrocinio",
+    color: "#27ae60"
+  }
+};
+const medEstado = e => MED_ESTADOS[e] || MED_ESTADOS.en_curso;
+const medTitulo = m => (m.solicitante || "SIN NOMBRE") + (m.contraparte ? " C/ " + m.contraparte : "");
+function MediacionesView({
+  data,
+  reload,
+  cfg,
+  reloadCfg,
+  foco,
+  limpiarFoco
+}) {
+  const {
+    toast
+  } = useApp();
+  const meds = data.mediaciones || [];
+  const [tab, setTab] = useState("en_curso");
+  const [filtroEsc, setFiltroEsc] = useState("");
+  const [q, setQ] = useState("");
+  const [exp, setExp] = useState(null);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [form, setForm] = useState({});
+  const [saving, setSaving] = useState(false);
+  const [nota, setNota] = useState({});
+  const [audOpen, setAudOpen] = useState(null);
+  const [audForm, setAudForm] = useState({});
+  const [cierreOpen, setCierreOpen] = useState(null);
+  const [cierreForm, setCierreForm] = useState({});
+  const f = (k, v) => setForm(p => ({
+    ...p,
+    [k]: v
+  }));
+  useEffect(() => {
+    if (foco) {
+      setExp(foco);
+      setTab("todas");
+      limpiarFoco && limpiarFoco();
+    }
+  }, [foco]);
+  const nomEsc = n => String(n) === "1" ? (cfg?.esc1_nombre || "Escritorio 1") + " (con teléfono)" : String(n) === "2" ? cfg?.esc2_nombre || "Escritorio 2" : "Sin asignar";
+  const activas = meds.filter(m => !m.archivado);
+  const cuenta = esc => activas.filter(m => String(m.escritorio) === esc).length;
+  let lista = tab === "archivadas" ? meds.filter(m => m.archivado) : tab === "en_curso" ? activas.filter(m => (m.estado || "en_curso") === "en_curso") : tab === "cerradas" ? activas.filter(m => m.estado === "cerrada" || m.estado === "convertida") : meds;
+  if (filtroEsc) lista = lista.filter(m => String(m.escritorio) === filtroEsc);
+  const t = q.trim().toLowerCase();
+  if (t) lista = lista.filter(m => [m.solicitante, m.dniSolicitante, m.contraparte, m.dniContraparte, m.expediente, m.mediador].some(v => String(v || "").toLowerCase().includes(t)));
+  lista = [...lista].sort((a, b) => String(b.fechaAlta || "").localeCompare(String(a.fechaAlta || "")));
+
+  // ── Alta / edición ──
+  const abrirNueva = () => {
+    setForm({
+      estado: "en_curso",
+      escritorio: "",
+      tipoTags: [],
+      audiencias: [],
+      archivado: false
+    });
+    setModalOpen(true);
+  };
+  const guardar = async () => {
+    if (!String(form.solicitante || "").trim()) {
+      toast("Falta el nombre de la parte solicitante", "warn");
+      return;
+    }
+    if (!form.escritorio) {
+      toast("Indicá qué escritorio la lleva", "warn");
+      return;
+    }
+    setSaving(true);
+    try {
+      const payload = {
+        ...form,
+        solicitante: String(form.solicitante).trim().toUpperCase(),
+        contraparte: String(form.contraparte || "").trim().toUpperCase()
+      };
+      if (form.id) await api.update("mediaciones", form.id, payload);else await api.create("mediaciones", {
+        ...payload,
+        fechaAlta: today(),
+        historial: [],
+        bitacora: [{
+          id: uid(),
+          fecha: today(),
+          texto: "Mediación cargada. La lleva " + nomEsc(form.escritorio) + "."
+        }]
+      });
+      setModalOpen(false);
+      setForm({});
+      await reload("mediaciones");
+      toast(form.id ? "Mediación actualizada" : "Mediación cargada");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+    setSaving(false);
+  };
+  const patch = async (m, campos, texto) => {
+    try {
+      const bit = texto ? [...(m.bitacora || []), {
+        id: uid(),
+        fecha: today(),
+        texto
+      }] : m.bitacora || [];
+      await api.update("mediaciones", m.id, {
+        ...m,
+        ...campos,
+        bitacora: bit
+      });
+      await reload("mediaciones");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  const addNota = async m => {
+    const x = String(nota[m.id] || "").trim();
+    if (!x) return;
+    await patch(m, {}, x);
+    setNota(p => ({
+      ...p,
+      [m.id]: ""
+    }));
+  };
+
+  // ── Audiencias: van al calendario con prefijo MEDIACIÓN: ──
+  const guardarAud = async () => {
+    const m = audOpen;
+    if (!audForm.fecha) {
+      toast("Elegí la fecha de la audiencia", "warn");
+      return;
+    }
+    setSaving(true);
+    try {
+      const a = {
+        id: uid(),
+        fecha: audForm.fecha,
+        hora: audForm.hora || "09:00",
+        lugar: audForm.lugar || "",
+        nota: audForm.nota || ""
+      };
+      await api.update("mediaciones", m.id, {
+        ...m,
+        audiencias: [...(m.audiencias || []), a],
+        bitacora: [...(m.bitacora || []), {
+          id: uid(),
+          fecha: today(),
+          texto: "Audiencia agendada para el " + fd(a.fecha) + " " + a.hora + "."
+        }]
+      });
+      try {
+        await api.calCreateEvent({
+          titulo: "MEDIACIÓN: " + medTitulo(m),
+          fecha: a.fecha,
+          hora: a.hora,
+          duracionMin: 60,
+          ubicacion: a.lugar || m.centro || "",
+          descripcion: "Mediación · " + nomEsc(m.escritorio) + (m.mediador ? " · Mediador: " + m.mediador : "") + (a.nota ? " · " + a.nota : "")
+        });
+      } catch (e) {}
+      setAudOpen(null);
+      setAudForm({});
+      await reload("mediaciones");
+      toast("Audiencia agendada en el calendario");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+    setSaving(false);
+  };
+
+  // ── Cierre con resultado ──
+  const cerrar = async () => {
+    const m = cierreOpen;
+    if (!cierreForm.resultado) {
+      toast("Elegí el resultado", "warn");
+      return;
+    }
+    await patch(m, {
+      estado: "cerrada",
+      resultado: cierreForm.resultado,
+      notasResultado: cierreForm.notas || "",
+      fechaCierre: today()
+    }, "Cerrada: " + MED_RESULTADOS[cierreForm.resultado].label + (cierreForm.notas ? " — " + cierreForm.notas : ""));
+    setCierreOpen(null);
+    setCierreForm({});
+    toast("Mediación cerrada");
+  };
+
+  // ── Pasar a patrocinio: mismo escritorio, y ahí entra al balance ──
+  const convertir = async m => {
+    if (!m.escritorio) {
+      toast("Primero asigná el escritorio", "warn");
+      return;
+    }
+    if (!confirm("¿Pasar la mediación de " + medTitulo(m) + " a patrocinio?\n\n" + "Queda en " + nomEsc(m.escritorio) + " y desde ese momento CUENTA para el balance de patrocinios.\n" + "Se copian las dos partes con sus datos, el tipo de causa y la bitácora.")) return;
+    setSaving(true);
+    try {
+      const pat = {
+        nombre: medTitulo(m),
+        dni: m.dniSolicitante || "",
+        telefono: m.telSolicitante || "",
+        email: m.emailSolicitante || "",
+        domicilio: m.domSolicitante || "",
+        contraparte: m.contraparte || "",
+        telefonoContraparte: m.telContraparte || "",
+        emailContraparte: m.emailContraparte || "",
+        domicilioContraparte: m.domContraparte || "",
+        tipoTags: m.tipoTags || [],
+        expediente: m.expediente || "",
+        notas: [m.otrosSolicitante ? "Solicitante: " + m.otrosSolicitante : "", m.otrosContraparte ? "Contraparte: " + m.otrosContraparte : ""].filter(Boolean).join("\n"),
+        estado: "activa",
+        escritorio: String(m.escritorio),
+        turnoSugerido: String(m.escritorio),
+        cuentaBalance: true,
+        fechaAlta: today(),
+        cargadoPor: String(m.escritorio),
+        origenMediacion: m.id,
+        vinculadas: [],
+        plazos: [],
+        pasos: [],
+        avisos: [],
+        actuaciones: [],
+        audiencias: [],
+        bitacora: [...(m.bitacora || []), {
+          id: uid(),
+          fecha: today(),
+          texto: "Alta como patrocinio desde la mediación."
+        }],
+        historial: [{
+          fecha: new Date().toISOString(),
+          accion: "alta",
+          escritorio: String(m.escritorio),
+          por: String(m.escritorio),
+          sugerido: String(m.escritorio),
+          motivo: "Viene de una mediación del mismo escritorio"
+        }],
+        archivado: false
+      };
+      const res = await api.create("patrocinios", pat);
+      if (String(cfg?.carga_inicial) !== "TRUE") await api.setConfig("ultimo_turno", String(m.escritorio));
+      await patch(m, {
+        estado: "convertida",
+        fechaCierre: today(),
+        patrocinioId: res && (res.id || res.data && res.data.id) || ""
+      }, "Pasó a patrocinio en " + nomEsc(m.escritorio) + ".");
+      await reload("patrocinios");
+      if (reloadCfg) await reloadCfg();
+      toast("Pasó a patrocinio. Ya cuenta para el balance.");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+    setSaving(false);
+  };
+  const inp = {
+    background: "var(--input-bg)",
+    border: "1.5px solid var(--border)",
+    borderRadius: 8,
+    padding: "7px 12px",
+    fontSize: 13,
+    color: "var(--text)",
+    outline: "none"
+  };
+  const sub = txt => /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 10,
+      fontFamily: "DM Mono, monospace",
+      textTransform: "uppercase",
+      letterSpacing: "0.08em",
+      color: "var(--muted)",
+      margin: "6px 0 8px"
+    }
+  }, txt);
+  const Parte = ({
+    titulo,
+    nombre,
+    dni,
+    tel,
+    dom,
+    email,
+    otros
+  }) => /*#__PURE__*/React.createElement("div", {
+    style: {
+      flex: 1,
+      minWidth: 220,
+      padding: "11px 14px",
+      background: "var(--surface2)",
+      borderRadius: 9
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 10,
+      fontFamily: "DM Mono, monospace",
+      textTransform: "uppercase",
+      color: "var(--muted)",
+      marginBottom: 4
+    }
+  }, titulo), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 14,
+      fontWeight: 700,
+      color: "var(--text)"
+    }
+  }, nombre || "—"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12.5,
+      color: "var(--text)",
+      lineHeight: 1.7,
+      marginTop: 3
+    }
+  }, dni && /*#__PURE__*/React.createElement("div", null, "DNI ", dni), tel && /*#__PURE__*/React.createElement("div", null, "Tel. ", tel), dom && /*#__PURE__*/React.createElement("div", null, dom), email && /*#__PURE__*/React.createElement("div", null, email), otros && /*#__PURE__*/React.createElement("div", {
+    style: {
+      color: "var(--muted)"
+    }
+  }, otros), !dni && !tel && !dom && !email && !otros && /*#__PURE__*/React.createElement("div", {
+    style: {
+      color: "var(--muted)",
+      fontStyle: "italic"
+    }
+  }, "Sin datos de contacto")));
+  return /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: "28px 32px",
+      maxWidth: 1180,
+      margin: "0 auto"
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      justifyContent: "space-between",
+      alignItems: "flex-start",
+      marginBottom: 18,
+      flexWrap: "wrap",
+      gap: 12
+    }
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("h1", {
+    style: {
+      fontFamily: "Lora, serif",
+      fontSize: 26,
+      fontWeight: 700,
+      color: "var(--text)",
+      margin: 0
+    }
+  }, "Mediaciones"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: "var(--muted)",
+      marginTop: 5,
+      lineHeight: 1.6
+    }
+  }, "Registro de quién lleva cada mediación. ", /*#__PURE__*/React.createElement("b", null, "No cuenta para el balance de patrocinios"), ": si pasa a patrocinio, queda en el mismo escritorio y recién ahí entra al balance.")), /*#__PURE__*/React.createElement(Btn, {
+    onClick: abrirNueva
+  }, "+ Nueva mediación")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 12,
+      marginBottom: 16,
+      flexWrap: "wrap"
+    }
+  }, ["1", "2"].map(n => /*#__PURE__*/React.createElement("div", {
+    key: n,
+    style: {
+      padding: "10px 16px",
+      background: "var(--surface)",
+      border: "1px solid var(--border)",
+      borderLeft: "4px solid " + ESC_COLOR[n],
+      borderRadius: 10
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: "var(--muted)"
+    }
+  }, nomEsc(n)), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 20,
+      fontWeight: 700,
+      color: "var(--text)",
+      fontFamily: "Lora, serif"
+    }
+  }, cuenta(n))))), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 8,
+      marginBottom: 16,
+      flexWrap: "wrap",
+      alignItems: "center"
+    }
+  }, [["en_curso", "En curso"], ["cerradas", "Cerradas"], ["archivadas", "Archivadas"], ["todas", "Todas"]].map(([v, l]) => /*#__PURE__*/React.createElement("button", {
+    key: v,
+    onClick: () => setTab(v),
+    style: {
+      padding: "6px 14px",
+      borderRadius: 8,
+      fontSize: 12.5,
+      cursor: "pointer",
+      border: "1.5px solid " + (tab === v ? "var(--gold)" : "var(--border)"),
+      background: tab === v ? "rgba(212,175,55,0.12)" : "transparent",
+      color: tab === v ? "var(--gold)" : "var(--muted)",
+      fontWeight: tab === v ? 700 : 400
+    }
+  }, l)), /*#__PURE__*/React.createElement("select", {
+    value: filtroEsc,
+    onChange: e => setFiltroEsc(e.target.value),
+    style: inp
+  }, /*#__PURE__*/React.createElement("option", {
+    value: ""
+  }, "Los dos escritorios"), /*#__PURE__*/React.createElement("option", {
+    value: "1"
+  }, nomEsc("1")), /*#__PURE__*/React.createElement("option", {
+    value: "2"
+  }, nomEsc("2"))), /*#__PURE__*/React.createElement("input", {
+    value: q,
+    onChange: e => setQ(e.target.value),
+    placeholder: "Buscar por nombre, DNI, expediente o mediador...",
+    style: {
+      ...inp,
+      flex: 1,
+      minWidth: 200
+    }
+  })), lista.length === 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: 40,
+      textAlign: "center",
+      color: "var(--muted)",
+      fontSize: 13
+    }
+  }, "No hay mediaciones para mostrar."), lista.map(m => {
+    const est = medEstado(m.estado);
+    const abierta = exp === m.id;
+    const prox = (m.audiencias || []).filter(a => soloFecha(a.fecha) >= today()).sort((a, b) => soloFecha(a.fecha).localeCompare(soloFecha(b.fecha)))[0];
+    return /*#__PURE__*/React.createElement("div", {
+      key: m.id,
+      style: {
+        background: "var(--surface)",
+        border: "1px solid var(--border)",
+        borderLeft: "4px solid " + (ESC_COLOR[String(m.escritorio)] || "var(--muted)"),
+        borderRadius: 11,
+        marginBottom: 10,
+        overflow: "hidden"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      onClick: () => setExp(abierta ? null : m.id),
+      style: {
+        padding: "13px 17px",
+        cursor: "pointer",
+        display: "flex",
+        alignItems: "center",
+        gap: 12,
+        flexWrap: "wrap"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        flex: 1,
+        minWidth: 200
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 15,
+        fontWeight: 700,
+        color: "var(--text)",
+        fontFamily: "Lora, serif"
+      }
+    }, medTitulo(m), m.archivado && /*#__PURE__*/React.createElement("span", {
+      style: {
+        marginLeft: 8,
+        fontSize: 10,
+        fontFamily: "DM Mono, monospace",
+        padding: "1px 6px",
+        borderRadius: 4,
+        background: "var(--surface2)",
+        color: "var(--muted)"
+      }
+    }, "ARCHIVADO")), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: "var(--muted)",
+        marginTop: 3,
+        display: "flex",
+        gap: 6,
+        flexWrap: "wrap",
+        alignItems: "center"
+      }
+    }, /*#__PURE__*/React.createElement("span", null, nomEsc(m.escritorio)), (m.tipoTags || []).map(x => {
+      const ti = tipoInfo(x);
+      return ti ? /*#__PURE__*/React.createElement("span", {
+        key: x,
+        style: {
+          fontSize: 10,
+          fontFamily: "DM Mono, monospace",
+          padding: "1px 6px",
+          borderRadius: 4,
+          border: "1px solid " + ti.color,
+          color: ti.color
+        }
+      }, ti.label) : null;
+    }), prox && /*#__PURE__*/React.createElement("span", null, "· audiencia ", fd(prox.fecha), " ", prox.hora))), m.resultado && MED_RESULTADOS[m.resultado] && /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 10.5,
+        fontFamily: "DM Mono, monospace",
+        padding: "2px 8px",
+        borderRadius: 5,
+        background: MED_RESULTADOS[m.resultado].color,
+        color: "#fff"
+      }
+    }, MED_RESULTADOS[m.resultado].label), /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 10.5,
+        fontFamily: "DM Mono, monospace",
+        padding: "2px 8px",
+        borderRadius: 5,
+        border: "1px solid " + est.color,
+        color: est.color
+      }
+    }, est.label), /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: "var(--muted)",
+        fontSize: 12
+      }
+    }, abierta ? "▲" : "▼")), abierta && /*#__PURE__*/React.createElement("div", {
+      style: {
+        borderTop: "1px solid var(--border)"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        padding: "14px 18px",
+        display: "flex",
+        gap: 12,
+        flexWrap: "wrap"
+      }
+    }, /*#__PURE__*/React.createElement(Parte, {
+      titulo: "Solicitante",
+      nombre: m.solicitante,
+      dni: m.dniSolicitante,
+      tel: m.telSolicitante,
+      dom: m.domSolicitante,
+      email: m.emailSolicitante,
+      otros: m.otrosSolicitante
+    }), /*#__PURE__*/React.createElement(Parte, {
+      titulo: "Contraparte",
+      nombre: m.contraparte,
+      dni: m.dniContraparte,
+      tel: m.telContraparte,
+      dom: m.domContraparte,
+      email: m.emailContraparte,
+      otros: m.otrosContraparte
+    })), (m.mediador || m.centro || m.expediente) && /*#__PURE__*/React.createElement("div", {
+      style: {
+        padding: "0 18px 12px",
+        fontSize: 12.5,
+        color: "var(--text)"
+      }
+    }, m.mediador && /*#__PURE__*/React.createElement("span", null, "Mediador: ", m.mediador), m.centro && /*#__PURE__*/React.createElement("span", null, " · ", m.centro), m.expediente && /*#__PURE__*/React.createElement("span", null, " · Exp. ", m.expediente)), m.resultado && /*#__PURE__*/React.createElement("div", {
+      style: {
+        margin: "0 18px 12px",
+        padding: "9px 13px",
+        background: "var(--surface2)",
+        borderRadius: 8,
+        borderLeft: "3px solid " + ((MED_RESULTADOS[m.resultado] || {}).color || "var(--muted)"),
+        fontSize: 12.5,
+        color: "var(--text)"
+      }
+    }, /*#__PURE__*/React.createElement("b", null, (MED_RESULTADOS[m.resultado] || {}).label), m.fechaCierre ? " el " + fd(m.fechaCierre) : "", m.notasResultado ? " — " + m.notasResultado : ""), /*#__PURE__*/React.createElement("div", {
+      style: {
+        padding: "12px 18px",
+        borderTop: "1px solid var(--border)"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        justifyContent: "space-between",
+        alignItems: "center",
+        marginBottom: 8
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 13,
+        fontWeight: 700,
+        color: "var(--text)"
+      }
+    }, "Audiencias"), m.estado !== "convertida" && /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: () => {
+        setAudOpen(m);
+        setAudForm({
+          fecha: today(),
+          hora: "09:00",
+          lugar: m.centro || ""
+        });
+      }
+    }, "Agendar audiencia")), (m.audiencias || []).length === 0 && /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: "var(--muted)",
+        fontStyle: "italic"
+      }
+    }, "Sin audiencias agendadas"), [...(m.audiencias || [])].sort((a, b) => soloFecha(a.fecha).localeCompare(soloFecha(b.fecha))).map(a => /*#__PURE__*/React.createElement("div", {
+      key: a.id,
+      style: {
+        fontSize: 12.5,
+        color: soloFecha(a.fecha) < today() ? "var(--muted)" : "var(--text)",
+        padding: "4px 0"
+      }
+    }, fd(a.fecha), " ", a.hora, a.lugar ? " · " + a.lugar : "", a.nota ? " — " + a.nota : ""))), /*#__PURE__*/React.createElement("div", {
+      style: {
+        padding: "12px 18px",
+        borderTop: "1px solid var(--border)",
+        display: "flex",
+        gap: 8,
+        flexWrap: "wrap"
+      }
+    }, /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: () => {
+        setForm({
+          ...m,
+          tipoTags: m.tipoTags || []
+        });
+        setModalOpen(true);
+      }
+    }, "Editar datos"), m.estado !== "convertida" && /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      onClick: () => convertir(m),
+      disabled: saving
+    }, "Pasar a patrocinio"), (m.estado || "en_curso") === "en_curso" && /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: () => {
+        setCierreOpen(m);
+        setCierreForm({
+          resultado: "",
+          notas: ""
+        });
+      }
+    }, "Cerrar con resultado"), m.estado === "cerrada" && /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: () => patch(m, {
+        estado: "en_curso",
+        resultado: "",
+        notasResultado: "",
+        fechaCierre: ""
+      }, "Reabierta.")
+    }, "Reabrir"), !m.archivado && /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: () => {
+        if (confirm("¿Archivar la mediación de " + medTitulo(m) + "?")) patch(m, {
+          archivado: true
+        }, "Archivada.");
+      }
+    }, "Archivar"), m.archivado && /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: () => patch(m, {
+        archivado: false
+      }, "Devuelta a activas.")
+    }, "Devolver a activas")), /*#__PURE__*/React.createElement("div", {
+      style: {
+        padding: "12px 18px",
+        borderTop: "1px solid var(--border)"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 13,
+        fontWeight: 700,
+        color: "var(--text)",
+        marginBottom: 8
+      }
+    }, "Qué se hizo"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 8,
+        marginBottom: 8
+      }
+    }, /*#__PURE__*/React.createElement("input", {
+      value: nota[m.id] || "",
+      onChange: e => setNota(p => ({
+        ...p,
+        [m.id]: e.target.value
+      })),
+      onKeyDown: e => {
+        if (e.key === "Enter") addNota(m);
+      },
+      placeholder: "Anotar una gestión...",
+      style: {
+        ...inp,
+        flex: 1
+      }
+    }), /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      onClick: () => addNota(m)
+    }, "Anotar")), /*#__PURE__*/React.createElement("div", {
+      style: {
+        maxHeight: 200,
+        overflowY: "auto",
+        display: "flex",
+        flexDirection: "column",
+        gap: 5
+      }
+    }, [...(m.bitacora || [])].reverse().map(b => /*#__PURE__*/React.createElement("div", {
+      key: b.id,
+      style: {
+        padding: "7px 12px",
+        background: "var(--surface2)",
+        borderRadius: 7,
+        fontSize: 12,
+        color: "var(--text)"
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        color: "var(--muted)",
+        fontFamily: "DM Mono, monospace",
+        fontSize: 10.5,
+        marginRight: 8
+      }
+    }, fd(b.fecha)), b.texto))))));
+  }), /*#__PURE__*/React.createElement(Modal, {
+    open: modalOpen,
+    onClose: () => {
+      setModalOpen(false);
+      setForm({});
+    },
+    title: form.id ? "Editar mediación" : "Nueva mediación",
+    wide: true
+  }, sub("Quién la lleva"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 8,
+      marginBottom: 14,
+      flexWrap: "wrap"
+    }
+  }, ["1", "2"].map(n => /*#__PURE__*/React.createElement("button", {
+    key: n,
+    onClick: () => f("escritorio", n),
+    disabled: form.estado === "convertida",
+    style: {
+      padding: "8px 14px",
+      borderRadius: 8,
+      cursor: "pointer",
+      fontSize: 12.5,
+      border: "1.5px solid " + ESC_COLOR[n],
+      background: String(form.escritorio) === n ? ESC_COLOR[n] : "transparent",
+      color: String(form.escritorio) === n ? "#fff" : ESC_COLOR[n],
+      fontWeight: 700
+    }
+  }, nomEsc(n)))), sub("Parte solicitante"), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "Nombre *",
+    value: form.solicitante,
+    onChange: v => f("solicitante", v),
+    required: true
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "DNI",
+    value: form.dniSolicitante,
+    onChange: v => f("dniSolicitante", v)
+  })), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "Teléfono",
+    value: form.telSolicitante,
+    onChange: v => f("telSolicitante", v)
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Email",
+    value: form.emailSolicitante,
+    onChange: v => f("emailSolicitante", v)
+  })), /*#__PURE__*/React.createElement(Input, {
+    label: "Domicilio",
+    value: form.domSolicitante,
+    onChange: v => f("domSolicitante", v)
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Otros datos útiles",
+    value: form.otrosSolicitante,
+    onChange: v => f("otrosSolicitante", v),
+    placeholder: "Horario para llamar, trabajo, otro teléfono..."
+  }), sub("Contraparte"), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "Nombre",
+    value: form.contraparte,
+    onChange: v => f("contraparte", v)
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "DNI",
+    value: form.dniContraparte,
+    onChange: v => f("dniContraparte", v)
+  })), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "Teléfono",
+    value: form.telContraparte,
+    onChange: v => f("telContraparte", v)
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Email",
+    value: form.emailContraparte,
+    onChange: v => f("emailContraparte", v)
+  })), /*#__PURE__*/React.createElement(Input, {
+    label: "Domicilio",
+    value: form.domContraparte,
+    onChange: v => f("domContraparte", v)
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Otros datos útiles",
+    value: form.otrosContraparte,
+    onChange: v => f("otrosContraparte", v)
+  }), sub("Mediación"), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "Mediador",
+    value: form.mediador,
+    onChange: v => f("mediador", v)
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Centro / lugar",
+    value: form.centro,
+    onChange: v => f("centro", v)
+  })), /*#__PURE__*/React.createElement(Input, {
+    label: "Expediente (si tiene)",
+    value: form.expediente,
+    onChange: v => f("expediente", v)
+  }), sub("Tipo de causa"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginBottom: 14
+    }
+  }, TIPOS_CAUSA.map(g => /*#__PURE__*/React.createElement("div", {
+    key: g.grupo,
+    style: {
+      display: "flex",
+      gap: 10,
+      marginBottom: 6,
+      alignItems: "flex-start"
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 10,
+      color: "var(--muted)",
+      fontFamily: "DM Mono, monospace",
+      width: 74,
+      flexShrink: 0,
+      paddingTop: 4
+    }
+  }, g.grupo), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 5,
+      flexWrap: "wrap",
+      flex: 1
+    }
+  }, g.items.map(ti => {
+    const act = (form.tipoTags || []).includes(ti.id);
+    return /*#__PURE__*/React.createElement("button", {
+      key: ti.id,
+      onClick: () => {
+        const cur = form.tipoTags || [];
+        f("tipoTags", act ? cur.filter(x => x !== ti.id) : [...cur, ti.id]);
+      },
+      style: {
+        padding: "3px 9px",
+        borderRadius: 6,
+        cursor: "pointer",
+        fontSize: 11,
+        fontFamily: "DM Mono, monospace",
+        fontWeight: act ? 700 : 400,
+        border: "1.5px solid " + ti.color,
+        background: act ? ti.color : "transparent",
+        color: act ? "#fff" : ti.color
+      }
+    }, ti.label);
+  }))))), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 10,
+      justifyContent: "flex-end"
+    }
+  }, /*#__PURE__*/React.createElement(Btn, {
+    variant: "ghost",
+    onClick: () => {
+      setModalOpen(false);
+      setForm({});
+    }
+  }, "Cancelar"), /*#__PURE__*/React.createElement(Btn, {
+    onClick: guardar,
+    disabled: saving
+  }, saving ? "Guardando..." : form.id ? "Guardar cambios" : "Cargar mediación"))), /*#__PURE__*/React.createElement(Modal, {
+    open: !!audOpen,
+    onClose: () => {
+      setAudOpen(null);
+      setAudForm({});
+    },
+    title: "Agendar audiencia de mediación"
+  }, audOpen && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 13,
+      color: "var(--muted)",
+      marginBottom: 12
+    }
+  }, medTitulo(audOpen)), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "Fecha *",
+    value: audForm.fecha,
+    onChange: v => setAudForm(p => ({
+      ...p,
+      fecha: v
+    })),
+    type: "date",
+    required: true
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Hora",
+    value: audForm.hora,
+    onChange: v => setAudForm(p => ({
+      ...p,
+      hora: v
+    })),
+    type: "time"
+  })), /*#__PURE__*/React.createElement(Input, {
+    label: "Lugar",
+    value: audForm.lugar,
+    onChange: v => setAudForm(p => ({
+      ...p,
+      lugar: v
+    }))
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Nota",
+    value: audForm.nota,
+    onChange: v => setAudForm(p => ({
+      ...p,
+      nota: v
+    }))
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11.5,
+      color: "var(--muted)",
+      marginBottom: 12
+    }
+  }, "Se agenda en el calendario como ", /*#__PURE__*/React.createElement("b", null, "MEDIACIÓN:"), " y suena una hora antes y a la hora."), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 10,
+      justifyContent: "flex-end"
+    }
+  }, /*#__PURE__*/React.createElement(Btn, {
+    variant: "ghost",
+    onClick: () => {
+      setAudOpen(null);
+      setAudForm({});
+    }
+  }, "Cancelar"), /*#__PURE__*/React.createElement(Btn, {
+    onClick: guardarAud,
+    disabled: saving
+  }, saving ? "Guardando..." : "Agendar"))), /*#__PURE__*/React.createElement(Modal, {
+    open: !!cierreOpen,
+    onClose: () => {
+      setCierreOpen(null);
+      setCierreForm({});
+    },
+    title: "Cerrar mediación"
+  }, cierreOpen && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 13,
+      color: "var(--muted)",
+      marginBottom: 12
+    }
+  }, medTitulo(cierreOpen)), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 8,
+      flexWrap: "wrap",
+      marginBottom: 14
+    }
+  }, Object.keys(MED_RESULTADOS).map(k => /*#__PURE__*/React.createElement("button", {
+    key: k,
+    onClick: () => setCierreForm(p => ({
+      ...p,
+      resultado: k
+    })),
+    style: {
+      padding: "7px 13px",
+      borderRadius: 8,
+      cursor: "pointer",
+      fontSize: 12.5,
+      fontWeight: 700,
+      border: "1.5px solid " + MED_RESULTADOS[k].color,
+      background: cierreForm.resultado === k ? MED_RESULTADOS[k].color : "transparent",
+      color: cierreForm.resultado === k ? "#fff" : MED_RESULTADOS[k].color
+    }
+  }, MED_RESULTADOS[k].label))), /*#__PURE__*/React.createElement(Textarea, {
+    label: "Notas (opcional)",
+    value: cierreForm.notas,
+    onChange: v => setCierreForm(p => ({
+      ...p,
+      notas: v
+    })),
+    rows: 3
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 10,
+      justifyContent: "flex-end"
+    }
+  }, /*#__PURE__*/React.createElement(Btn, {
+    variant: "ghost",
+    onClick: () => {
+      setCierreOpen(null);
+      setCierreForm({});
+    }
+  }, "Cancelar"), /*#__PURE__*/React.createElement(Btn, {
+    onClick: cerrar
+  }, "Cerrar mediación"))));
 }
 
 // ═════════════════════════════════════════════════════════
@@ -10802,7 +12193,7 @@ function PatrociniosView({
         color: "#27ae60",
         flexShrink: 0
       }
-    }, "hecho ", fd(x.fechaCumplido)))))), (p.juzgado || p.secretaria || p.contraparte || p.telefono || (p.vinculadas || []).length > 0) && /*#__PURE__*/React.createElement("div", {
+    }, "hecho ", fd(x.fechaCumplido)))))), (p.juzgado || p.secretaria || p.contraparte || p.telefono || p.domicilio || p.telefonoContraparte || p.domicilioContraparte || (p.vinculadas || []).length > 0) && /*#__PURE__*/React.createElement("div", {
       style: {
         borderTop: "1px solid var(--border)",
         padding: "14px 18px"
@@ -10869,7 +12260,67 @@ function PatrociniosView({
         fontSize: 13,
         color: "var(--text)"
       }
-    }, p.telefono)), p.fechaAlta && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+    }, p.telefono)), p.email && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 10,
+        color: "var(--muted)",
+        fontFamily: "DM Mono, monospace",
+        textTransform: "uppercase"
+      }
+    }, "Email"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 13,
+        color: "var(--text)"
+      }
+    }, p.email)), p.domicilio && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 10,
+        color: "var(--muted)",
+        fontFamily: "DM Mono, monospace",
+        textTransform: "uppercase"
+      }
+    }, "Domicilio"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 13,
+        color: "var(--text)"
+      }
+    }, p.domicilio)), p.telefonoContraparte && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 10,
+        color: "var(--muted)",
+        fontFamily: "DM Mono, monospace",
+        textTransform: "uppercase"
+      }
+    }, "Tel. contraparte"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 13,
+        color: "var(--text)"
+      }
+    }, p.telefonoContraparte)), p.emailContraparte && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 10,
+        color: "var(--muted)",
+        fontFamily: "DM Mono, monospace",
+        textTransform: "uppercase"
+      }
+    }, "Email contraparte"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 13,
+        color: "var(--text)"
+      }
+    }, p.emailContraparte)), p.domicilioContraparte && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontSize: 10,
+        color: "var(--muted)",
+        fontFamily: "DM Mono, monospace",
+        textTransform: "uppercase"
+      }
+    }, "Domicilio contraparte"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 13,
+        color: "var(--text)"
+      }
+    }, p.domicilioContraparte)), p.fechaAlta && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
       style: {
         fontSize: 10,
         color: "var(--muted)",
@@ -11397,15 +12848,16 @@ function PatrociniosView({
     label: "Secretaría",
     value: form.secretaria,
     onChange: v => f("secretaria", v)
-  })), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
-    label: "Contraparte",
-    value: form.contraparte,
-    onChange: v => f("contraparte", v)
-  }), /*#__PURE__*/React.createElement(Input, {
-    label: "Abogado contraparte",
-    value: form.abogadoContraparte,
-    onChange: v => f("abogadoContraparte", v)
-  })), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+  })), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 10,
+      fontFamily: "DM Mono, monospace",
+      textTransform: "uppercase",
+      letterSpacing: "0.08em",
+      color: "var(--muted)",
+      margin: "4px 0 8px"
+    }
+  }, "Cliente — contacto"), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
     label: "Teléfono",
     value: form.telefono,
     onChange: v => f("telefono", v)
@@ -11414,7 +12866,41 @@ function PatrociniosView({
     value: form.email,
     onChange: v => f("email", v),
     type: "email"
-  })), /*#__PURE__*/React.createElement("div", {
+  })), /*#__PURE__*/React.createElement(Input, {
+    label: "Domicilio",
+    value: form.domicilio,
+    onChange: v => f("domicilio", v)
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 10,
+      fontFamily: "DM Mono, monospace",
+      textTransform: "uppercase",
+      letterSpacing: "0.08em",
+      color: "var(--muted)",
+      margin: "4px 0 8px"
+    }
+  }, "Contraparte"), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "Contraparte",
+    value: form.contraparte,
+    onChange: v => f("contraparte", v)
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Abogado contraparte",
+    value: form.abogadoContraparte,
+    onChange: v => f("abogadoContraparte", v)
+  })), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+    label: "Teléfono contraparte",
+    value: form.telefonoContraparte,
+    onChange: v => f("telefonoContraparte", v)
+  }), /*#__PURE__*/React.createElement(Input, {
+    label: "Email contraparte",
+    value: form.emailContraparte,
+    onChange: v => f("emailContraparte", v),
+    type: "email"
+  })), /*#__PURE__*/React.createElement(Input, {
+    label: "Domicilio contraparte",
+    value: form.domicilioContraparte,
+    onChange: v => f("domicilioContraparte", v)
+  }), /*#__PURE__*/React.createElement("div", {
     style: {
       marginBottom: 14
     }
@@ -12808,6 +14294,275 @@ function EscritorioDashboard({
 }
 
 // ── Configuracion de Patrocinios ──
+// ═════════════════════════════════════════════════════════
+// MANTENIMIENTO (DICIEMBRE3)
+// Accesos directos para publicar una versión nueva, con un indicador que
+// dice si la app y el backend quedaron en la misma versión.
+// ═════════════════════════════════════════════════════════
+
+// APP_VERSION sube en cada tanda. BACKEND_MINIMO sube SOLO cuando la tanda
+// cambia el GAS: es la versión de Apps Script más vieja con la que esta app
+// funciona. Así, una tanda que no toca el backend no obliga a pegarlo de nuevo.
+const APP_VERSION = "diciembre4";
+const BACKEND_MINIMO = "2026-12-diciembre3";
+
+// "2026-12-diciembre3" -> [2026, 12, 3]. Compara por año, mes y número final,
+// para que diciembre10 quede después de diciembre9.
+const claveVersion = v => {
+  const m = String(v || "").match(/^(\d{4})-(\d{2})-\D*?(\d+)?[a-z]*$/i);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3] || 0)];
+};
+const versionAlMenos = (v, min) => {
+  const a = claveVersion(v),
+    b = claveVersion(min);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return true;
+};
+const REPO = "cristiancasascaronxo-gif/defensoria";
+const SHEET_ID = "1ZQ5gm0ldwBM1lX4Y1du0ZIm-ov6jQP0ZXeIsx9UKszo";
+const APP_URL = "https://defensoria-defensoriabv-projects.vercel.app";
+function MantenimientoPanel({
+  cfg,
+  reloadCfg
+}) {
+  const {
+    toast
+  } = useApp();
+  const [abierto, setAbierto] = useState(false);
+  const [pwd, setPwd] = useState("");
+  const [scriptId, setScriptId] = useState("");
+  const [guardando, setGuardando] = useState(false);
+  useEffect(() => {
+    setScriptId(cfg?.gas_script_id || "");
+  }, [cfg]);
+  const backend = String(cfg?._schema || "");
+  const backendCorto = backend.replace(/^\d{4}-\d{2}-/, "");
+  // "coinciden" ahora significa: el backend publicado alcanza para esta app
+  const coinciden = !!backend && versionAlMenos(backend, BACKEND_MINIMO);
+  const minimoCorto = BACKEND_MINIMO.replace(/^\d{4}-\d{2}-/, "");
+  const idLimpio = String(cfg?.gas_script_id || "").trim();
+  const gasEditor = idLimpio ? "https://script.google.com/home/projects/" + idLimpio + "/edit" : "https://script.google.com/home";
+  const gasDeploys = idLimpio ? "https://script.google.com/home/projects/" + idLimpio + "/deployments" : "";
+  const entrar = () => {
+    if (pwd !== PASSWORD_TRANSFER) {
+      toast("Contraseña incorrecta", "error");
+      return;
+    }
+    setAbierto(true);
+    setPwd("");
+  };
+  const guardarId = async () => {
+    // Aceptar el ID solo o la dirección completa del editor
+    const m = String(scriptId).match(/projects\/([^/?#]+)/);
+    const id = (m ? m[1] : String(scriptId)).trim();
+    setGuardando(true);
+    try {
+      await api.setConfig("gas_script_id", id);
+      if (reloadCfg) await reloadCfg();
+      toast(id ? "ID guardado: los accesos van directo al proyecto" : "ID borrado");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+    setGuardando(false);
+  };
+  const Link = ({
+    href,
+    titulo,
+    sub,
+    destacado
+  }) => /*#__PURE__*/React.createElement("a", {
+    href: href,
+    target: "_blank",
+    rel: "noopener noreferrer",
+    style: {
+      display: "block",
+      padding: "10px 14px",
+      borderRadius: 9,
+      textDecoration: "none",
+      background: destacado ? "rgba(212,175,55,0.12)" : "var(--surface2)",
+      border: "1.5px solid " + (destacado ? "var(--gold)" : "var(--border)"),
+      marginBottom: 7
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 13,
+      fontWeight: 700,
+      color: "var(--text)"
+    }
+  }, titulo, " ↗"), sub && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11.5,
+      color: "var(--muted)",
+      marginTop: 2,
+      lineHeight: 1.5
+    }
+  }, sub));
+  const Titulo = ({
+    children
+  }) => /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 10.5,
+      fontFamily: "DM Mono, monospace",
+      textTransform: "uppercase",
+      letterSpacing: "0.08em",
+      color: "var(--muted)",
+      margin: "14px 0 8px"
+    }
+  }, children);
+  return /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 22
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11,
+      fontFamily: "DM Mono, monospace",
+      textTransform: "uppercase",
+      letterSpacing: "0.08em",
+      color: "var(--muted)",
+      marginBottom: 8
+    }
+  }, "Mantenimiento"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: "11px 14px",
+      borderRadius: 9,
+      marginBottom: 10,
+      fontSize: 12.5,
+      color: "var(--text)",
+      background: coinciden ? "rgba(39,174,96,0.10)" : "rgba(192,57,43,0.10)",
+      border: "1.5px solid " + (coinciden ? "#27ae60" : "#c0392b")
+    }
+  }, /*#__PURE__*/React.createElement("b", null, "App: ", APP_VERSION.toUpperCase()), " · ", /*#__PURE__*/React.createElement("b", null, "Backend: ", backend ? backendCorto.toUpperCase() : "sin dato"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11.5,
+      color: "var(--muted)",
+      marginTop: 3
+    }
+  }, coinciden ? "El backend publicado es el que esta versión necesita (" + minimoCorto.toUpperCase() + " o posterior). Todo en orden." : !backend ? "El backend no informa su versión: todavía corre un Apps Script anterior a DICIEMBRE3, o no se publicó como Nueva versión." : "Esta app necesita el backend " + minimoCorto.toUpperCase() + " o posterior. Falta pegar el Apps Script y publicarlo como Nueva versión. Si ya lo hiciste, probá Ctrl+Shift+R.")), !abierto ? /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 8,
+      alignItems: "center",
+      flexWrap: "wrap"
+    }
+  }, /*#__PURE__*/React.createElement("input", {
+    type: "password",
+    value: pwd,
+    onChange: e => setPwd(e.target.value),
+    onKeyDown: e => {
+      if (e.key === "Enter") entrar();
+    },
+    placeholder: "Contraseña para ver los accesos",
+    style: {
+      background: "var(--input-bg)",
+      border: "1.5px solid var(--border)",
+      borderRadius: 8,
+      padding: "7px 12px",
+      fontSize: 13,
+      color: "var(--text)",
+      outline: "none",
+      minWidth: 220
+    }
+  }), /*#__PURE__*/React.createElement(Btn, {
+    small: true,
+    onClick: entrar
+  }, "Abrir accesos")) : /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement(Titulo, null, "Cómo se publica una versión nueva"), /*#__PURE__*/React.createElement("ol", {
+    style: {
+      fontSize: 12.5,
+      color: "var(--text)",
+      lineHeight: 1.75,
+      paddingLeft: 20,
+      margin: 0
+    }
+  }, /*#__PURE__*/React.createElement("li", null, /*#__PURE__*/React.createElement("b", null, "Backend primero"), ", si cambió: pegar el GAS, Ctrl+S, Implementar → Gestionar implementaciones → ✏ → ", /*#__PURE__*/React.createElement("b", null, "Nueva versión"), " → Implementar.", /*#__PURE__*/React.createElement("span", {
+    style: {
+      color: "#c0392b"
+    }
+  }, " Nunca \"Nueva implementación\": cambia la URL y la app deja de andar.")), /*#__PURE__*/React.createElement("li", null, /*#__PURE__*/React.createElement("b", null, "Index:"), " subir el index.html a GitHub y esperar un minuto."), /*#__PURE__*/React.createElement("li", null, "Abrir la app con ", /*#__PURE__*/React.createElement("b", null, "Ctrl+Shift+R"), " y mirar que el recuadro de arriba esté en verde.")), /*#__PURE__*/React.createElement(Titulo, null, "1 · Backend (Apps Script)"), !idLimpio && /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: "9px 13px",
+      background: "rgba(192,57,43,0.10)",
+      border: "1.5px solid #c0392b",
+      borderRadius: 8,
+      fontSize: 12,
+      color: "var(--text)",
+      marginBottom: 8
+    }
+  }, "Sin ID cargado el acceso abre la lista de proyectos. ", /*#__PURE__*/React.createElement("b", null, "Elegí DEFENSOR, el verde con 👥"), " — no el \"DefensorIA\", que está vacío."), /*#__PURE__*/React.createElement(Link, {
+    href: gasEditor,
+    titulo: idLimpio ? "Abrir el proyecto DEFENSOR" : "Abrir Apps Script",
+    sub: "Para pegar el DefensorIA_GAS.js",
+    destacado: true
+  }), gasDeploys && /*#__PURE__*/React.createElement(Link, {
+    href: gasDeploys,
+    titulo: "Gestionar implementaciones",
+    sub: "Editar la existente → Nueva versión"
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "flex",
+      gap: 8,
+      alignItems: "center",
+      marginTop: 4,
+      flexWrap: "wrap"
+    }
+  }, /*#__PURE__*/React.createElement("input", {
+    value: scriptId,
+    onChange: e => setScriptId(e.target.value),
+    placeholder: "ID del proyecto, o pegá la dirección del editor",
+    style: {
+      flex: 1,
+      minWidth: 240,
+      background: "var(--input-bg)",
+      border: "1.5px solid var(--border)",
+      borderRadius: 8,
+      padding: "7px 12px",
+      fontSize: 12.5,
+      color: "var(--text)",
+      outline: "none",
+      fontFamily: "DM Mono, monospace"
+    }
+  }), /*#__PURE__*/React.createElement(Btn, {
+    small: true,
+    variant: "ghost",
+    onClick: guardarId,
+    disabled: guardando
+  }, guardando ? "Guardando..." : "Guardar ID")), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: "var(--muted)",
+      marginTop: 4
+    }
+  }, "Está en la dirección del editor: script.google.com/home/projects/", /*#__PURE__*/React.createElement("b", null, "ESTO"), "/edit"), /*#__PURE__*/React.createElement(Titulo, null, "2 · Index (GitHub)"), /*#__PURE__*/React.createElement(Link, {
+    href: "https://github.com/" + REPO + "/upload/main",
+    titulo: "Subir el index.html",
+    sub: "Arrastrás el archivo y confirmás. Es la forma más simple.",
+    destacado: true
+  }), /*#__PURE__*/React.createElement(Link, {
+    href: "https://github.com/" + REPO + "/edit/main/index.html",
+    titulo: "Editar el index.html",
+    sub: "Solo para cambios a mano: el archivo pesa más de 600 KB."
+  }), /*#__PURE__*/React.createElement(Titulo, null, "3 · App y datos"), /*#__PURE__*/React.createElement(Link, {
+    href: APP_URL,
+    titulo: "La app en Vercel",
+    sub: "Abrir con Ctrl+Shift+R para saltear el caché"
+  }), /*#__PURE__*/React.createElement(Link, {
+    href: "https://docs.google.com/spreadsheets/d/" + SHEET_ID + "/edit",
+    titulo: "La planilla de datos",
+    sub: "⚠ No tocar la fila 1 ni el orden de las columnas: si se corren, los datos se guardan en el lugar equivocado."
+  }), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 10
+    }
+  }, /*#__PURE__*/React.createElement(Btn, {
+    small: true,
+    variant: "ghost",
+    onClick: () => setAbierto(false)
+  }, "Ocultar accesos"))));
+}
 function ConfigPatrocinios({
   open,
   onClose,
@@ -12970,7 +14725,10 @@ function ConfigPatrocinios({
   }, "Días inhábiles, feriados y feria judicial"), /*#__PURE__*/React.createElement(DiasInhabilesPanel, {
     data: data,
     reload: reload
-  })), /*#__PURE__*/React.createElement("div", {
+  })), /*#__PURE__*/React.createElement(MantenimientoPanel, {
+    cfg: cfg,
+    reloadCfg: reloadCfg
+  }), /*#__PURE__*/React.createElement("div", {
     style: {
       display: "flex",
       justifyContent: "flex-end",
@@ -12985,6 +14743,445 @@ function ConfigPatrocinios({
 // ─────────────────────────────────────────────────────────
 // INFORMES MODALS
 // ─────────────────────────────────────────────────────────
+// ═════════════════════════════════════════════════════════
+// INFORME GENERAL (DICIEMBRE4)
+// Documento imprimible para la jefatura. Las listas son TODO lo activo, de
+// cualquier año: el período solo filtra la agenda del calendario.
+// Sin DNI: es un papel que sale de la app y queda en otra oficina.
+// Colores fijos (no las variables del tema) para que se imprima igual en
+// modo claro y oscuro.
+// ═════════════════════════════════════════════════════════
+
+const IG_ID = "informe-general-imprimible";
+function InformeGeneral({
+  data,
+  cfg,
+  onClose
+}) {
+  const hoy = today();
+  const anio = Number(hoy.slice(0, 4));
+  const [hasta, setHasta] = useState(() => {
+    const [y, m, d] = hoy.split("-").map(Number);
+    const dt = new Date(y, m, d); // mismo día del mes siguiente
+    return iso(dt.getFullYear(), dt.getMonth() + 1, dt.getDate());
+  });
+  const [eventos, setEventos] = useState(null);
+  const [errorCal, setErrorCal] = useState(false);
+
+  // El backend lee el calendario de hoy en adelante
+  useEffect(() => {
+    const dias = Math.max(1, diasEntre(hoy, hasta) + 1);
+    setEventos(null);
+    setErrorCal(false);
+    api.calGetEvents(dias).then(evs => setEventos((Array.isArray(evs) ? evs : []).filter(e => String(e.inicio).slice(0, 10) <= hasta))).catch(() => setErrorCal(true));
+  }, [hasta]);
+  const enAnio = f => String(f || "").slice(0, 4) === String(anio);
+  const porNombre = campo => (a, b) => String(a[campo] || "").localeCompare(String(b[campo] || ""));
+  const nomEsc = n => String(n) === "1" ? cfg?.esc1_nombre || "Escritorio 1" : cfg?.esc2_nombre || "Escritorio 2";
+
+  // ── Imputados ──
+  const presos = presosActivos(data.presos).sort(porNombre("nombre"));
+  const est = contarEstados(data.presos);
+  const presosAnio = (data.presos || []).filter(p => enAnio(p.ingreso)).length;
+  const libertadTxt = p => {
+    const e = estadoLibertad(p);
+    if (e === "privado") return (p.badges || []).includes("s_domicil") ? "Privado — domiciliaria" : "Privado de libertad";
+    if (e === "libre") return "En libertad";
+    return "Sin clasificar";
+  };
+
+  // ── Patrocinios (el "error de carga" no es un caso) ──
+  const pats = (data.patrocinios || []).filter(p => !p.archivado && p.cuentaBalance !== false);
+  const patsEsc = n => pats.filter(p => String(p.escritorio || "1") === n).sort(porNombre("nombre"));
+  const patsAnio = (data.patrocinios || []).filter(p => p.cuentaBalance !== false && enAnio(p.fechaAlta)).length;
+  const tiposTxt = p => (p.tipoTags || []).map(t => (tipoInfo(t) || {}).label).filter(Boolean).join(" ") || p.tipoCausa || "—";
+
+  // ── Mediaciones ──
+  const meds = (data.mediaciones || []).filter(m => !m.archivado && (m.estado || "en_curso") === "en_curso");
+  const medsEsc = n => meds.filter(m => String(m.escritorio) === n).sort(porNombre("solicitante"));
+  const medsAnio = (data.mediaciones || []).filter(m => enAnio(m.fechaAlta)).length;
+  const proxAud = m => {
+    const a = (m.audiencias || []).filter(x => soloFecha(x.fecha) >= hoy).sort((x, y) => soloFecha(x.fecha).localeCompare(soloFecha(y.fecha)))[0];
+    return a ? fd(a.fecha) + (a.hora ? " " + a.hora : "") : "—";
+  };
+
+  // ── Internaciones ──
+  const ints = (data.internaciones || []).filter(i => !i.archivado && i.estado !== "cerrada").sort(porNombre("paciente"));
+  const intsAnio = (data.internaciones || []).filter(i => enAnio(i.fechaCreacion || i.fechaMail)).length;
+
+  // ── Querellas ──
+  const ques = (data.querellas || []).filter(x => !x.archivado && x.etapa !== "terminada").sort(porNombre("querellante"));
+  const quesAnio = (data.querellas || []).filter(x => enAnio(x.fechaCreacion)).length;
+
+  // ── Agenda agrupada por día ──
+  const grupos = {};
+  (eventos || []).forEach(ev => {
+    const d = String(ev.inicio).slice(0, 10);
+    (grupos[d] = grupos[d] || []).push(ev);
+  });
+  const dias = Object.keys(grupos).sort();
+  const horaEv = ev => ev.todoElDia ? "Todo el día" : new Date(ev.inicio).toLocaleTimeString("es-AR", {
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+
+  // ── Estilos de impresión ──
+  const C = {
+    tinta: "#111",
+    gris: "#555",
+    linea: "#ccc",
+    fondo: "#f3f3f3",
+    acento: "#1a2744"
+  };
+  const th = {
+    textAlign: "left",
+    padding: "5px 8px",
+    borderBottom: "1.5px solid " + C.tinta,
+    fontSize: 10.5,
+    textTransform: "uppercase",
+    letterSpacing: "0.04em",
+    color: C.gris,
+    fontWeight: 700
+  };
+  const td = {
+    padding: "5px 8px",
+    borderBottom: "1px solid " + C.linea,
+    fontSize: 11.5,
+    verticalAlign: "top",
+    color: C.tinta
+  };
+  const h2 = {
+    fontFamily: "Lora, Georgia, serif",
+    fontSize: 16,
+    color: C.acento,
+    margin: "22px 0 4px",
+    paddingBottom: 4,
+    borderBottom: "2px solid " + C.acento,
+    breakAfter: "avoid"
+  };
+  const nota = {
+    fontSize: 10.5,
+    color: C.gris,
+    margin: "0 0 8px"
+  };
+  const Tabla = ({
+    cols,
+    filas,
+    vacio
+  }) => filas.length === 0 ? /*#__PURE__*/React.createElement("div", {
+    style: {
+      ...nota,
+      fontStyle: "italic",
+      margin: "6px 0 10px"
+    }
+  }, vacio) : /*#__PURE__*/React.createElement("table", {
+    style: {
+      width: "100%",
+      borderCollapse: "collapse",
+      marginBottom: 10
+    }
+  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, cols.map(c => /*#__PURE__*/React.createElement("th", {
+    key: c,
+    style: th
+  }, c)))), /*#__PURE__*/React.createElement("tbody", null, filas.map((f, i) => /*#__PURE__*/React.createElement("tr", {
+    key: i,
+    style: {
+      breakInside: "avoid"
+    }
+  }, f.map((v, j) => /*#__PURE__*/React.createElement("td", {
+    key: j,
+    style: td
+  }, v))))));
+  const Cifra = ({
+    label,
+    valor,
+    sub
+  }) => /*#__PURE__*/React.createElement("div", {
+    style: {
+      border: "1px solid " + C.linea,
+      borderRadius: 6,
+      padding: "8px 10px",
+      breakInside: "avoid"
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 10,
+      textTransform: "uppercase",
+      letterSpacing: "0.05em",
+      color: C.gris
+    }
+  }, label), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 20,
+      fontWeight: 700,
+      color: C.tinta,
+      fontFamily: "Lora, Georgia, serif"
+    }
+  }, valor), sub && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 10.5,
+      color: C.gris,
+      lineHeight: 1.4
+    }
+  }, sub));
+  const contenido = /*#__PURE__*/React.createElement("div", {
+    id: IG_ID,
+    style: {
+      position: "fixed",
+      inset: 0,
+      zIndex: 600,
+      background: "#e9e9e9",
+      overflowY: "auto"
+    }
+  }, /*#__PURE__*/React.createElement("style", null, `
+        @media print {
+          body > *:not(#${IG_ID}) { display: none !important; }
+          #${IG_ID} { position: static !important; overflow: visible !important; background: #fff !important; }
+          #${IG_ID} .ig-barra { display: none !important; }
+          #${IG_ID} .ig-hoja { box-shadow: none !important; margin: 0 !important; padding: 0 !important; max-width: none !important; }
+          @page { size: A4; margin: 14mm; }
+        }
+      `), /*#__PURE__*/React.createElement("div", {
+    className: "ig-barra",
+    style: {
+      position: "sticky",
+      top: 0,
+      zIndex: 2,
+      background: "#1a2744",
+      color: "#fff",
+      padding: "10px 20px",
+      display: "flex",
+      gap: 14,
+      alignItems: "center",
+      flexWrap: "wrap"
+    }
+  }, /*#__PURE__*/React.createElement("b", {
+    style: {
+      fontSize: 14
+    }
+  }, "Informe general"), /*#__PURE__*/React.createElement("label", {
+    style: {
+      fontSize: 12.5,
+      display: "flex",
+      gap: 6,
+      alignItems: "center"
+    }
+  }, "Agenda hasta", /*#__PURE__*/React.createElement("input", {
+    type: "date",
+    value: hasta,
+    min: hoy,
+    onChange: e => e.target.value && setHasta(e.target.value),
+    style: {
+      border: "none",
+      borderRadius: 6,
+      padding: "4px 8px",
+      fontSize: 12.5
+    }
+  })), /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 11.5,
+      opacity: 0.75
+    }
+  }, "El período solo filtra la agenda. Las listas son todo lo activo."), /*#__PURE__*/React.createElement("div", {
+    style: {
+      flex: 1
+    }
+  }), /*#__PURE__*/React.createElement("button", {
+    onClick: () => window.print(),
+    style: {
+      background: "#d4af37",
+      color: "#1a2744",
+      border: "none",
+      borderRadius: 7,
+      padding: "7px 16px",
+      fontWeight: 700,
+      cursor: "pointer",
+      fontSize: 13
+    }
+  }, "Imprimir / Guardar PDF"), /*#__PURE__*/React.createElement("button", {
+    onClick: onClose,
+    style: {
+      background: "transparent",
+      color: "#fff",
+      border: "1.5px solid rgba(255,255,255,0.5)",
+      borderRadius: 7,
+      padding: "6px 14px",
+      cursor: "pointer",
+      fontSize: 13
+    }
+  }, "Cerrar")), /*#__PURE__*/React.createElement("div", {
+    className: "ig-hoja",
+    style: {
+      maxWidth: 820,
+      margin: "24px auto 60px",
+      background: "#fff",
+      padding: "36px 44px",
+      boxShadow: "0 2px 14px rgba(0,0,0,0.15)",
+      color: C.tinta,
+      fontFamily: "DM Sans, Arial, sans-serif"
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      textAlign: "center",
+      borderBottom: "2px solid " + C.acento,
+      paddingBottom: 12,
+      marginBottom: 14
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11,
+      letterSpacing: "0.06em",
+      textTransform: "uppercase",
+      color: C.gris
+    }
+  }, DEP_CORTA), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontFamily: "Lora, Georgia, serif",
+      fontSize: 24,
+      fontWeight: 700,
+      color: C.acento,
+      marginTop: 6
+    }
+  }, "Informe general"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: C.gris,
+      marginTop: 3
+    }
+  }, "Bell Ville, ", fechaEnLetras(hoy))), /*#__PURE__*/React.createElement("h2", {
+    style: h2
+  }, "Resumen"), /*#__PURE__*/React.createElement("p", {
+    style: nota
+  }, "Casos activos al ", fd(hoy), ", de cualquier año. \"Ingresados en ", anio, "\": casos sumados desde el 1 de enero."), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: "grid",
+      gridTemplateColumns: "repeat(3, 1fr)",
+      gap: 8,
+      marginBottom: 6
+    }
+  }, /*#__PURE__*/React.createElement(Cifra, {
+    label: "Imputados",
+    valor: presos.length,
+    sub: est.privado + " privados de libertad · " + est.libre + " en libertad" + (est.sin ? " · " + est.sin + " sin clasificar" : "") + " · " + presosAnio + " ingresados en " + anio
+  }), /*#__PURE__*/React.createElement(Cifra, {
+    label: "Patrocinios",
+    valor: pats.length,
+    sub: nomEsc("1") + ": " + patsEsc("1").length + " · " + nomEsc("2") + ": " + patsEsc("2").length + " · " + patsAnio + " ingresados en " + anio
+  }), /*#__PURE__*/React.createElement(Cifra, {
+    label: "Mediaciones en curso",
+    valor: meds.length,
+    sub: nomEsc("1") + ": " + medsEsc("1").length + " · " + nomEsc("2") + ": " + medsEsc("2").length + " · " + medsAnio + " ingresadas en " + anio
+  }), /*#__PURE__*/React.createElement(Cifra, {
+    label: "Internaciones activas",
+    valor: ints.length,
+    sub: intsAnio + " ingresadas en " + anio
+  }), /*#__PURE__*/React.createElement(Cifra, {
+    label: "Querellas activas",
+    valor: ques.length,
+    sub: quesAnio + " ingresadas en " + anio
+  }), /*#__PURE__*/React.createElement(Cifra, {
+    label: "Agenda",
+    valor: eventos ? eventos.length : "…",
+    sub: "Eventos del " + fd(hoy) + " al " + fd(hasta)
+  })), /*#__PURE__*/React.createElement("p", {
+    style: {
+      ...nota,
+      fontStyle: "italic"
+    }
+  }, "Los ingresos del año incluyen casos preexistentes incorporados durante la carga inicial del sistema."), /*#__PURE__*/React.createElement("h2", {
+    style: h2
+  }, "Imputados activos (", presos.length, ")"), /*#__PURE__*/React.createElement(Tabla, {
+    cols: ["Nombre", "SAC", "Delito", "Situación"],
+    vacio: "Sin imputados activos.",
+    filas: presos.map(p => [p.nombre, p.sac || "—", p.delito || "—", libertadTxt(p)])
+  }), ["1", "2"].map(n => /*#__PURE__*/React.createElement("div", {
+    key: "p" + n
+  }, /*#__PURE__*/React.createElement("h2", {
+    style: h2
+  }, "Patrocinios — Escritorio ", n, ": ", nomEsc(n), " (", patsEsc(n).length, ")"), /*#__PURE__*/React.createElement(Tabla, {
+    cols: ["Carátula / cliente", "Expediente", "Tipo de causa"],
+    vacio: "Sin patrocinios activos.",
+    filas: patsEsc(n).map(p => [p.nombre, p.expediente || "—", tiposTxt(p)])
+  }))), ["1", "2"].map(n => /*#__PURE__*/React.createElement("div", {
+    key: "m" + n
+  }, /*#__PURE__*/React.createElement("h2", {
+    style: h2
+  }, "Mediaciones — Escritorio ", n, ": ", nomEsc(n), " (", medsEsc(n).length, ")"), /*#__PURE__*/React.createElement(Tabla, {
+    cols: ["Partes", "Tipo", "Próxima audiencia"],
+    vacio: "Sin mediaciones en curso.",
+    filas: medsEsc(n).map(m => [medTitulo(m), tiposTxt(m), proxAud(m)])
+  }))), /*#__PURE__*/React.createElement("h2", {
+    style: h2
+  }, "Internaciones activas (", ints.length, ")"), /*#__PURE__*/React.createElement(Tabla, {
+    cols: ["Paciente", "Hospital", "Estado", "Vence (10 días corridos)"],
+    vacio: "Sin internaciones activas.",
+    filas: ints.map(i => {
+      const r = relojInternacion(i, data.inhabiles || []);
+      return [i.paciente, i.hospital || "—", intEstado(i.estado).label, i.estado === "seguimiento" ? "Escrito presentado" : r ? fd(r.vence) + (r.vencido ? " (vencido)" : "") : "—"];
+    })
+  }), /*#__PURE__*/React.createElement("h2", {
+    style: h2
+  }, "Querellas activas (", ques.length, ")"), /*#__PURE__*/React.createElement(Tabla, {
+    cols: ["Querellante", "SAC", "Delito", "Etapa"],
+    vacio: "Sin querellas activas.",
+    filas: ques.map(x => [x.querellante, x.sac || "—", x.delito || "—", queEtapa(x.etapa).label])
+  }), /*#__PURE__*/React.createElement("h2", {
+    style: h2
+  }, "Agenda del ", fd(hoy), " al ", fd(hasta)), errorCal && /*#__PURE__*/React.createElement("div", {
+    style: nota
+  }, "No se pudo leer el calendario. Reintentá cambiando la fecha o cerrando y abriendo el informe."), !errorCal && eventos === null && /*#__PURE__*/React.createElement("div", {
+    style: nota
+  }, "Cargando el calendario…"), !errorCal && eventos && dias.length === 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      ...nota,
+      fontStyle: "italic"
+    }
+  }, "Sin eventos en el período."), dias.map(d => /*#__PURE__*/React.createElement("div", {
+    key: d,
+    style: {
+      breakInside: "avoid",
+      marginBottom: 8
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11.5,
+      fontWeight: 700,
+      background: C.fondo,
+      padding: "4px 8px",
+      textTransform: "capitalize"
+    }
+  }, diaNombreLargo(d)), grupos[d].map((ev, i) => /*#__PURE__*/React.createElement("div", {
+    key: ev.eventId || i,
+    style: {
+      display: "flex",
+      gap: 10,
+      padding: "3px 8px",
+      fontSize: 11.5,
+      borderBottom: "1px solid " + C.linea
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      minWidth: 72,
+      color: C.gris
+    }
+  }, horaEv(ev)), /*#__PURE__*/React.createElement("span", {
+    style: {
+      flex: 1
+    }
+  }, ev.titulo, ev.ubicacion ? " — " + ev.ubicacion : ""))))), /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 28,
+      paddingTop: 8,
+      borderTop: "1px solid " + C.linea,
+      fontSize: 10,
+      color: C.gris,
+      textAlign: "center"
+    }
+  }, "Generado por DefensorIA el ", fd(hoy), ". Sin datos de documento de identidad.")));
+
+  // Portal directo al body: así la regla de impresión puede ocultar todo lo demás
+  return typeof ReactDOM !== "undefined" && ReactDOM.createPortal ? ReactDOM.createPortal(contenido, document.body) : contenido;
+}
 function InformeDiario({
   data,
   onClose
@@ -13020,7 +15217,11 @@ function InformeDiario({
   const SEP = "══════════════════════════════════";
   let txt = SEP + "\n📋 INFORME DIARIO — DEFENSORÍA\n" + fechaStr.toUpperCase() + "\n" + SEP + "\n\n";
   txt += "📊 SITUACIÓN GENERAL\n";
-  txt += "• Total imputados activos: " + (data.presos?.length || 0) + "\n";
+  txt += "• Total imputados activos: " + presosActivos(data.presos).length + "\n";
+  const egresosHoy = (data.presos || []).filter(p => p.egreso && soloFecha(p.fechaEgreso) === hoyISO);
+  if (egresosHoy.length) {
+    txt += "• Egresos del día: " + egresosHoy.length + " (" + egresosHoy.map(p => p.nombre + " — " + ((EGRESOS[p.egreso] || {}).label || p.egreso)).join("; ") + ")\n";
+  }
   txt += "• Privados de libertad: " + estG.privado + " (" + estG.up + " en UP · " + estG.domiciliaria + " domiciliaria)\n";
   txt += "• En libertad: " + estG.libre + "\n";
   if (estG.sin) txt += "• Sin clasificar: " + estG.sin + "\n";
@@ -13348,7 +15549,7 @@ function InformeDefensoria({
       t += `• Patrocinios activos: ${pats.length}\n  - Escritorio 1${ESC1_SUFIJO}: ${q1}\n  - Escritorio 2: ${q2}\n${sep}\n\n`;
     }
     if (chks.presos) {
-      const activos = (data.presos || []).filter(p => !p.archivado);
+      const activos = presosActivos(data.presos);
       const ing = activos.filter(p => inR(p.ingreso));
       const e = contarEstados(data.presos);
       t += `IMPUTADOS\nCartera: ${activos.length} · Privados de libertad: ${e.privado}\n`;
@@ -13565,6 +15766,7 @@ const ENTIDAD_LABEL = {
   patrocinios: "patrocinios",
   internaciones: "internaciones",
   querellas: "querellas",
+  mediaciones: "mediaciones",
   escritos: "escritos",
   vlGlobal: "videollamadas",
   inhabiles: "días inhábiles",
@@ -13778,7 +15980,7 @@ function App() {
   // guardada y queda anotada la falla para avisar arriba de todo.
   const loadAll = useCallback(async () => {
     setLoading(true);
-    const entities = ["presos", "tareas", "novedades", "vistas", "patrocinios", "internaciones", "querellas", "escritos", "vlGlobal", "inhabiles", "sugerencias"];
+    const entities = ["presos", "tareas", "novedades", "vistas", "patrocinios", "mediaciones", "internaciones", "querellas", "escritos", "vlGlobal", "inhabiles", "sugerencias"];
     const newData = {};
     const nuevasFallas = {};
     for (const entity of entities) {
@@ -13935,6 +16137,9 @@ function App() {
     small: true,
     onClick: () => openModal("informeDiario")
   }, "📋 Informe Diario"), /*#__PURE__*/React.createElement(Btn, {
+    small: true,
+    onClick: () => openModal("informeGeneral")
+  }, "🗂 Informe general"), /*#__PURE__*/React.createElement(Btn, {
     variant: "ghost",
     small: true,
     onClick: () => openModal("informeDefensoria")
@@ -14007,6 +16212,13 @@ function App() {
     cfg: cfg,
     foco: focusItem?.vista === "internaciones" ? focusItem.id : null,
     limpiarFoco: limpiarFoco
+  }), view === "mediaciones" && /*#__PURE__*/React.createElement(MediacionesView, {
+    data: data,
+    reload: reload,
+    cfg: cfg,
+    reloadCfg: reloadCfg,
+    foco: focusItem?.vista === "mediaciones" ? focusItem.id : null,
+    limpiarFoco: limpiarFoco
   }), view === "querellas" && /*#__PURE__*/React.createElement(QuerellasView, {
     data: data,
     reload: reload,
@@ -14031,6 +16243,10 @@ function App() {
     cfg: cfg
   })), modal === "informeDiario" && /*#__PURE__*/React.createElement(InformeDiario, {
     data: data,
+    onClose: closeModal
+  }), modal === "informeGeneral" && /*#__PURE__*/React.createElement(InformeGeneral, {
+    data: data,
+    cfg: cfg,
     onClose: closeModal
   }), modal === "informeDefensoria" && /*#__PURE__*/React.createElement(InformeDefensoria, {
     data: data,
