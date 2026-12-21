@@ -364,6 +364,19 @@ const GAS_URL = "https://script.google.com/macros/s/AKfycbzOAhdfa0uygpJHXo19a55g
 const NET_TIMEOUT_MS = 30000;
 const NET_REINTENTOS = 3;
 const ACCIONES_LECTURA = ["getAll", "getConfig", "calGetEvents", "health"];
+
+// DICIEMBRE5 — Protección contra el "listo" falso. Ya pasó: se subió el index
+// pero el Apps Script no quedó publicado, la app decía que había guardado y
+// la planilla no tenía las columnas. Dos defensas:
+//  1. Si el backend publicado es más viejo que el que esta app necesita, no
+//     se escribe nada y se dice por qué (vale incluso con un backend viejo,
+//     que no sabe avisar).
+//  2. Si el backend avisa que descartó datos por falta de columna, es error.
+// setConfig queda afuera a propósito: la config es clave-valor y siempre
+// funciona, y hace falta para cargar el ID del Apps Script en Mantenimiento.
+const ACCIONES_ESCRITURA = ["create", "update", "delete", "batchCreate"];
+let BACKEND_PUBLICADO = null; // null = todavía no se sabe (no se bloquea)
+
 const dormir = ms => new Promise(r => setTimeout(r, ms));
 const api = {
   async fetchConTimeout(body) {
@@ -381,12 +394,19 @@ const api = {
       if (!res.ok) throw new Error("El servidor respondió " + res.status);
       const json = await res.json();
       if (json && json.error) throw new Error(json.error);
+      if (json && Array.isArray(json.ignorados) && json.ignorados.length) {
+        throw new Error("No se guardó todo: la planilla no tiene columna para " + json.ignorados.join(", ") + ". Falta publicar el Apps Script como Nueva versión (o forzar la migración).");
+      }
       return json;
     } finally {
       if (corte) clearTimeout(corte);
     }
   },
   async call(action, entity, payload = {}) {
+    if (ACCIONES_ESCRITURA.includes(action) && BACKEND_PUBLICADO !== null && !versionAlMenos(BACKEND_PUBLICADO, BACKEND_MINIMO)) {
+      const corto = v => String(v || "").replace(/^\d{4}-\d{2}-/, "").toUpperCase();
+      throw new Error("No se guardó: esta versión de la app necesita el Apps Script " + corto(BACKEND_MINIMO) + " y el publicado es " + (BACKEND_PUBLICADO ? corto(BACKEND_PUBLICADO) : "anterior a DICIEMBRE3") + ". Pegalo y publicalo como Nueva versión.");
+    }
     const body = {
       action,
       entity,
@@ -1350,6 +1370,13 @@ const EGRESOS = {
     label: "Concluida",
     corto: "CONCLUIDA",
     color: "#7f8c8d"
+  },
+  // DICIEMBRE5 — no es un final: el imputado puede volver si deja de pagar al
+  // abogado. Por eso tiene pestaña propia y no se mezcla con los que no vuelven.
+  particular: {
+    label: "Designó defensor particular",
+    corto: "DEFENSA PARTICULAR",
+    color: "#8e44ad"
   }
 };
 const MOTIVOS_CONCLUSION = ["Sobreseimiento", "Absolución", "Extinción de la acción penal"];
@@ -2987,6 +3014,8 @@ function PresosView({
   const [egresoOpen, setEgresoOpen] = useState(null); // { preso, tipo }
   const [motivoConcl, setMotivoConcl] = useState(MOTIVOS_CONCLUSION[0]);
   const [cerrarPend, setCerrarPend] = useState(true);
+  const [abogadoPart, setAbogadoPart] = useState("");
+  const [fechaPart, setFechaPart] = useState(today());
   const [egresando, setEgresando] = useState(false);
   const [activeFilters, setActiveFilters] = useState([]); // hashtag filter — array of badge ids
   const [search, setSearch] = useState("");
@@ -2996,9 +3025,10 @@ function PresosView({
   const [saving, setSaving] = useState(false);
   const allBadges = ALL_BADGE_GROUPS.flatMap(g => g.badges);
   const sinClasifCount = presosActivos(data.presos).filter(p => estadoLibertad(p) === "sin").length;
-  const egresados = (data.presos || []).filter(p => p.egreso);
+  const egresados = (data.presos || []).filter(p => p.egreso && p.egreso !== "particular");
+  const particulares = (data.presos || []).filter(p => p.egreso === "particular");
   // Filter: search + hashtag filters (AND logic — must have ALL selected)
-  let list = tabEgreso === "egresados" ? egresados : presosActivos(data.presos);
+  let list = tabEgreso === "egresados" ? egresados : tabEgreso === "particular" ? particulares : presosActivos(data.presos);
   if (search) list = list.filter(p => String(p.nombre || "").toLowerCase().includes(search.toLowerCase()) || String(p.sac || "").includes(search) || String(p.delito || "").toLowerCase().includes(search.toLowerCase()));
   if (activeFilters.includes(SIN_CLASIF_ID)) {
     // Excluyente por definicion: combinarlo con otro estado de libertad daria cero
@@ -3030,6 +3060,8 @@ function PresosView({
     e && e.stopPropagation();
     setMotivoConcl(MOTIVOS_CONCLUSION[0]);
     setCerrarPend(true);
+    setAbogadoPart("");
+    setFechaPart(today());
     setEgresoOpen({
       preso: p,
       tipo
@@ -3040,19 +3072,22 @@ function PresosView({
       preso: p,
       tipo
     } = egresoOpen;
-    const motivo = tipo === "ejecucion" ? "Sentencia firme — legajo remitido a Villa María" : motivoConcl;
+    const abog = String(abogadoPart || "").trim();
+    const motivo = tipo === "ejecucion" ? "Sentencia firme — legajo remitido a Villa María" : tipo === "particular" ? "Designó defensor particular" + (abog ? ": " + abog : "") : motivoConcl;
+    const fechaEg = tipo === "particular" ? fechaPart || today() : today();
     setEgresando(true);
     try {
       const hist = [...(p.historialEgreso || []), {
-        fecha: today(),
+        fecha: fechaEg,
         accion: tipo,
         motivo
       }];
       await api.update("presos", p.id, {
         ...p,
         egreso: tipo,
-        fechaEgreso: today(),
+        fechaEgreso: fechaEg,
         motivoEgreso: motivo,
+        abogadoParticular: tipo === "particular" ? abog : p.abogadoParticular || "",
         historialEgreso: hist
       });
 
@@ -3094,9 +3129,15 @@ function PresosView({
   };
   const reactivar = async (p, e) => {
     e && e.stopPropagation();
-    if (!confirm("¿Reactivar a " + p.nombre + "?\n\nVuelve a la lista de imputados activos y a todos los contadores. " + "Usalo si la causa se reabrió (casación, revisión) o si el egreso fue un error.\n\n" + "Lo pendiente que se archivó al egresar NO vuelve solo: revisalo en cada sección.")) return;
+    const vuelve = p.egreso === "particular";
+    const msg = vuelve ? "¿" + p.nombre + " vuelve a la Defensoría?\n\nRetoma la defensa con todo su historial y vuelve a contar en las estadísticas." + (p.abogadoParticular ? "\nQueda registrado que antes lo defendía " + p.abogadoParticular + "." : "") : "¿Reactivar a " + p.nombre + "?\n\nVuelve a la lista de imputados activos y a todos los contadores. " + "Usalo si la causa se reabrió (casación, revisión) o si el egreso fue un error.";
+    if (!confirm(msg + "\n\nLo pendiente que se archivó al egresar NO vuelve solo: revisalo en cada sección.")) return;
     try {
-      const hist = [...(p.historialEgreso || []), {
+      const hist = [...(p.historialEgreso || []), vuelve ? {
+        fecha: today(),
+        accion: "volvio",
+        motivo: "Volvió a la Defensoría" + (p.abogadoParticular ? " (lo defendía " + p.abogadoParticular + ")" : "")
+      } : {
         fecha: today(),
         accion: "reactivado",
         motivo: "Vuelve a activos"
@@ -3106,10 +3147,11 @@ function PresosView({
         egreso: "",
         fechaEgreso: "",
         motivoEgreso: "",
+        abogadoParticular: "",
         historialEgreso: hist
       });
       await reload("presos");
-      toast(p.nombre + " reactivado");
+      toast(vuelve ? p.nombre + " volvió a la Defensoría" : p.nombre + " reactivado");
     } catch (er) {
       toast(er.message, "error");
     }
@@ -3220,7 +3262,7 @@ function PresosView({
       alignItems: "center",
       flexWrap: "wrap"
     }
-  }, [["activos", "Activos (" + presosActivos(data.presos).length + ")"], ["egresados", "Egresados (" + egresados.length + ")"]].map(([v, l]) => /*#__PURE__*/React.createElement("button", {
+  }, [["activos", "Activos (" + presosActivos(data.presos).length + ")"], ["particular", "Defensa particular (" + particulares.length + ")"], ["egresados", "Egresados (" + egresados.length + ")"]].map(([v, l]) => /*#__PURE__*/React.createElement("button", {
     key: v,
     onClick: () => {
       setTabEgreso(v);
@@ -3241,7 +3283,12 @@ function PresosView({
       fontSize: 11.5,
       color: "var(--muted)"
     }
-  }, "Remitidos a ejecución o con causa concluida. No cuentan en ninguna estadística.")), /*#__PURE__*/React.createElement("input", {
+  }, "Remitidos a ejecución o con causa concluida. No cuentan en ninguna estadística."), tabEgreso === "particular" && /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontSize: 11.5,
+      color: "var(--muted)"
+    }
+  }, "Designaron abogado particular. No cuentan en las estadísticas, pero pueden volver: usá \"Vuelve a la Defensoría\".")), /*#__PURE__*/React.createElement("input", {
     value: search,
     onChange: e => setSearch(e.target.value),
     placeholder: "Buscar por nombre, SAC, delito...",
@@ -3653,7 +3700,22 @@ function PresosView({
         fontSize: 12.5,
         color: "var(--text)"
       }
-    }, /*#__PURE__*/React.createElement("b", null, (EGRESOS[p.egreso] || {}).label), p.fechaEgreso ? " el " + fd(p.fechaEgreso) : "", p.motivoEgreso ? " — " + p.motivoEgreso : ""), /*#__PURE__*/React.createElement("div", {
+    }, /*#__PURE__*/React.createElement("b", null, (EGRESOS[p.egreso] || {}).label), p.fechaEgreso ? " el " + fd(p.fechaEgreso) : "", p.motivoEgreso ? " — " + p.motivoEgreso : ""), (p.historialEgreso || []).length > 0 && /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginTop: 8,
+        fontSize: 11.5,
+        color: "var(--muted)",
+        lineHeight: 1.6
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        fontFamily: "DM Mono, monospace",
+        textTransform: "uppercase",
+        fontSize: 10
+      }
+    }, "Historial de defensa: "), (p.historialEgreso || []).map((h, k) => /*#__PURE__*/React.createElement("span", {
+      key: k
+    }, k ? " · " : "", fd(h.fecha), " ", h.motivo))), /*#__PURE__*/React.createElement("div", {
       style: {
         marginTop: 12,
         display: "flex",
@@ -3672,11 +3734,15 @@ function PresosView({
       small: true,
       variant: "ghost",
       onClick: e => abrirEgreso(p, "concluida", e)
-    }, "Concluida"), p.egreso && /*#__PURE__*/React.createElement(Btn, {
+    }, "Concluida"), !p.egreso && /*#__PURE__*/React.createElement(Btn, {
+      small: true,
+      variant: "ghost",
+      onClick: e => abrirEgreso(p, "particular", e)
+    }, "Designó defensor particular"), p.egreso && /*#__PURE__*/React.createElement(Btn, {
       small: true,
       variant: "ghost",
       onClick: e => reactivar(p, e)
-    }, "Reactivar"))));
+    }, p.egreso === "particular" ? "Vuelve a la Defensoría" : "Reactivar"))));
   }), !list.length && /*#__PURE__*/React.createElement("div", {
     style: {
       textAlign: "center",
@@ -3684,7 +3750,7 @@ function PresosView({
       color: "var(--muted)",
       fontSize: 14
     }
-  }, activeFilters.length > 0 ? "Ningún imputado tiene todos los hashtags seleccionados" : tabEgreso === "egresados" ? "Todavía no hay egresados" : "No hay imputados cargados")), /*#__PURE__*/React.createElement(Modal, {
+  }, activeFilters.length > 0 ? "Ningún imputado tiene todos los hashtags seleccionados" : tabEgreso === "egresados" ? "Todavía no hay egresados" : tabEgreso === "particular" ? "Nadie designó defensor particular" : "No hay imputados cargados")), /*#__PURE__*/React.createElement(Modal, {
     open: modalOpen,
     onClose: () => setModalOpen(false),
     title: form.id ? "Editar imputado" : "Nuevo imputado",
@@ -3843,7 +3909,27 @@ function PresosView({
       open: true,
       onClose: () => !egresando && setEgresoOpen(null),
       title: eg.label + ": " + p.nombre
-    }, tipo === "ejecucion" ? /*#__PURE__*/React.createElement("div", {
+    }, tipo === "particular" ? /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginBottom: 14
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 12.5,
+        color: "var(--text)",
+        lineHeight: 1.6,
+        marginBottom: 10
+      }
+    }, "Sale de los activos y de las estadísticas, y queda en la pestaña ", /*#__PURE__*/React.createElement("b", null, "Defensa particular"), ". Si vuelve, se retoma con \"Vuelve a la Defensoría\" y conserva todo su historial."), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+      label: "Abogado particular (opcional)",
+      value: abogadoPart,
+      onChange: setAbogadoPart
+    }), /*#__PURE__*/React.createElement(Input, {
+      label: "Fecha (opcional)",
+      value: fechaPart,
+      onChange: setFechaPart,
+      type: "date"
+    }))) : tipo === "ejecucion" ? /*#__PURE__*/React.createElement("div", {
       style: {
         padding: "12px 15px",
         background: "rgba(192,57,43,0.10)",
@@ -3944,7 +4030,7 @@ function PresosView({
     }, "Cancelar"), /*#__PURE__*/React.createElement(Btn, {
       onClick: confirmarEgreso,
       disabled: egresando
-    }, egresando ? "Guardando..." : tipo === "ejecucion" ? "Sí, está firme: remitir" : "Marcar concluida")));
+    }, egresando ? "Guardando..." : tipo === "ejecucion" ? "Sí, está firme: remitir" : tipo === "particular" ? "Confirmar" : "Marcar concluida")));
   })());
 }
 
@@ -14303,8 +14389,8 @@ function EscritorioDashboard({
 // APP_VERSION sube en cada tanda. BACKEND_MINIMO sube SOLO cuando la tanda
 // cambia el GAS: es la versión de Apps Script más vieja con la que esta app
 // funciona. Así, una tanda que no toca el backend no obliga a pegarlo de nuevo.
-const APP_VERSION = "diciembre4";
-const BACKEND_MINIMO = "2026-12-diciembre3";
+const APP_VERSION = "diciembre5";
+const BACKEND_MINIMO = "2026-12-diciembre5";
 
 // "2026-12-diciembre3" -> [2026, 12, 3]. Compara por año, mes y número final,
 // para que diciembre10 quede después de diciembre9.
@@ -16005,6 +16091,7 @@ function App() {
     try {
       const cf = await api.getConfig();
       setCfg(cf || {});
+      if (cf) BACKEND_PUBLICADO = String(cf._schema || "");
     } catch (e) {
       console.warn("config", e.message);
     }
@@ -16036,6 +16123,7 @@ function App() {
     try {
       const cf = await api.getConfig();
       setCfg(cf || {});
+      if (cf) BACKEND_PUBLICADO = String(cf._schema || "");
     } catch (e) {}
   }, []);
   useEffect(() => {
@@ -16171,7 +16259,20 @@ function App() {
     fallas: fallas,
     onReintentar: reintentarFallas,
     reintentando: reintentando
-  }), view === "dashboard" && /*#__PURE__*/React.createElement(Dashboard, {
+  }), cfg && "esc1_nombre" in cfg && !versionAlMenos(cfg._schema, BACKEND_MINIMO) && /*#__PURE__*/React.createElement("div", {
+    style: {
+      background: "rgba(192,57,43,0.12)",
+      borderBottom: "2px solid #c0392b",
+      padding: "12px 32px",
+      fontSize: 12.5,
+      color: "var(--text)",
+      lineHeight: 1.6
+    }
+  }, /*#__PURE__*/React.createElement("b", {
+    style: {
+      color: "#c0392b"
+    }
+  }, "Modo solo lectura: falta publicar el Apps Script."), " ", "Esta versión de la app necesita el backend ", BACKEND_MINIMO.replace(/^\d{4}-\d{2}-/, "").toUpperCase(), " y el publicado es", " ", cfg._schema ? String(cfg._schema).replace(/^\d{4}-\d{2}-/, "").toUpperCase() : "anterior a DICIEMBRE3", ". Hasta publicarlo no se guarda nada, para no perder datos. Pegá el Apps Script y en Implementar → Gestionar implementaciones elegí ", /*#__PURE__*/React.createElement("b", null, "Nueva versión"), ". Después, Ctrl+Shift+R."), view === "dashboard" && /*#__PURE__*/React.createElement(Dashboard, {
     data: data,
     setView: setView,
     openModal: openModal,
