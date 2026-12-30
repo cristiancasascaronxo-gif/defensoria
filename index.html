@@ -1380,6 +1380,26 @@ const EGRESOS = {
   }
 };
 const MOTIVOS_CONCLUSION = ["Sobreseimiento", "Absolución", "Extinción de la acción penal"];
+
+// DICIEMBRE8 — Radicación: fiscalía o cámara. El dato está repartido entre
+// hashtags de dependencia, hashtags de etapa y el campo "Repartición", que
+// pueden contradecirse. Regla acordada: si hay cualquier señal de cámara
+// gana cámara (lo normal es que quede el hashtag viejo de la fiscalía al
+// elevarse). #J.Corr y #Ejec cuentan como cámara. Sin señales: sin dato.
+const RADIC_CAMARA = ["cp1", "cp2", "cp3", "cp_gen", "toj", "jcorr", "ejec", "ej_gen", "etapa_elev", "etapa_oral", "etapa_cas", "abr_ofr_cp"];
+const RADIC_FISCALIA = ["fi1", "fi2", "fi3", "fi4", "fi5", "narc", "fi_gen", "etapa_instr", "abr_ofr_fi"];
+const radicacion = p => {
+  const b = p.badges || [];
+  const rep = String(p.reparticion || "");
+  if (b.some(x => RADIC_CAMARA.includes(x)) || rep === "Cámara Penal" || rep === "Ejecución Penal") return "camara";
+  if (b.some(x => RADIC_FISCALIA.includes(x)) || rep === "Fiscalía de Instrucción") return "fiscalia";
+  return "sin";
+};
+const RADIC_LABEL = {
+  fiscalia: "En fiscalía",
+  camara: "En cámara",
+  sin: "Sin dato de radicación"
+};
 const presoActivo = p => !p.egreso && !p.archivado;
 const presosActivos = arr => (arr || []).filter(presoActivo);
 // PATRONUS7 — #SinClasificar es un chip VIRTUAL: no se guarda en el Sheet ni
@@ -3028,8 +3048,15 @@ function PresosView({
   const egresados = (data.presos || []).filter(p => p.egreso && p.egreso !== "particular");
   const particulares = (data.presos || []).filter(p => p.egreso === "particular");
   // Filter: search + hashtag filters (AND logic — must have ALL selected)
-  let list = tabEgreso === "egresados" ? egresados : tabEgreso === "particular" ? particulares : presosActivos(data.presos);
-  if (search) list = list.filter(p => String(p.nombre || "").toLowerCase().includes(search.toLowerCase()) || String(p.sac || "").includes(search) || String(p.delito || "").toLowerCase().includes(search.toLowerCase()));
+  // DICIEMBRE7 — Con texto en el buscador se busca en TODAS las pestañas.
+  // Antes buscaba solo en la abierta: un remitido a ejecución no aparecía en
+  // "Activos" y parecía que nunca se había cargado, con riesgo de duplicarlo.
+  let list = search ? data.presos || [] : tabEgreso === "egresados" ? egresados : tabEgreso === "particular" ? particulares : presosActivos(data.presos);
+  if (search) {
+    const q = search.toLowerCase(),
+      qd = search.replace(/\D/g, "");
+    list = list.filter(p => String(p.nombre || "").toLowerCase().includes(q) || String(p.sac || "").includes(search) || qd.length >= 3 && (String(p.sac || "").replace(/\D/g, "").includes(qd) || String(p.dni || "").replace(/\D/g, "").includes(qd)) || String(p.delito || "").toLowerCase().includes(q));
+  }
   if (activeFilters.includes(SIN_CLASIF_ID)) {
     // Excluyente por definicion: combinarlo con otro estado de libertad daria cero
     list = list.filter(p => estadoLibertad(p) === "sin");
@@ -3179,11 +3206,29 @@ function PresosView({
     setModalOpen(true);
   };
   const toggleExpand = id => setExpanded(prev => prev === id ? null : id);
+
+  // DICIEMBRE7 — Imputados ya cargados con el mismo DNI o SAC, incluidos los
+  // egresados. No bloquea: en una causa con varios imputados el SAC se repite.
+  const soloDig = v => String(v || "").replace(/\D/g, "");
+  const duplicados = !form.id && modalOpen ? (data.presos || []).filter(p => {
+    const dni = soloDig(form.dni),
+      sac = soloDig(form.sac);
+    return dni.length >= 6 && soloDig(p.dni) === dni || sac.length >= 3 && soloDig(p.sac) === sac;
+  }) : [];
+  const estadoTxt = p => p.egreso && EGRESOS[p.egreso] ? EGRESOS[p.egreso].label + (p.fechaEgreso ? " el " + fd(p.fechaEgreso) : "") : "Activo";
+  const abrirExistente = p => {
+    setModalOpen(false);
+    setSearch("");
+    setActiveFilters([]);
+    setTabEgreso(p.egreso === "particular" ? "particular" : p.egreso ? "egresados" : "activos");
+    setExpanded(p.id);
+  };
   const save = async () => {
     if (!String(form.nombre || "").trim() || !String(form.sac || "").trim()) {
       toast("Nombre y SAC son requeridos", "warn");
       return;
     }
+    if (duplicados.length && !confirm("Ya hay " + duplicados.length + " imputado" + (duplicados.length > 1 ? "s" : "") + " con ese DNI o SAC:\n\n" + duplicados.map(p => "· " + p.nombre + " — SAC " + (p.sac || "—") + " — " + estadoTxt(p)).join("\n") + "\n\n¿Guardar igual como imputado nuevo?")) return;
     setSaving(true);
     try {
       if (form.id) {
@@ -3291,7 +3336,7 @@ function PresosView({
   }, "Designaron abogado particular. No cuentan en las estadísticas, pero pueden volver: usá \"Vuelve a la Defensoría\".")), /*#__PURE__*/React.createElement("input", {
     value: search,
     onChange: e => setSearch(e.target.value),
-    placeholder: "Buscar por nombre, SAC, delito...",
+    placeholder: "Buscar por nombre, SAC, DNI, delito...",
     style: {
       width: "100%",
       maxWidth: 400,
@@ -3302,9 +3347,15 @@ function PresosView({
       fontSize: 13,
       color: "var(--text)",
       outline: "none",
+      marginBottom: search ? 6 : 14
+    }
+  }), search && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11.5,
+      color: "var(--gold)",
       marginBottom: 14
     }
-  }), /*#__PURE__*/React.createElement("div", {
+  }, "Buscando en todas las pestañas: activos, defensa particular y egresados."), /*#__PURE__*/React.createElement("div", {
     style: {
       background: "var(--surface)",
       border: "1px solid var(--border)",
@@ -3774,7 +3825,48 @@ function PresosView({
     label: "Delito",
     value: form.delito,
     onChange: v => f("delito", v)
-  })), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
+  })), duplicados.length > 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      padding: "11px 14px",
+      background: "rgba(230,126,34,0.12)",
+      border: "1.5px solid #e67e22",
+      borderRadius: 9,
+      marginBottom: 14
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12.5,
+      fontWeight: 700,
+      color: "var(--text)",
+      marginBottom: 6
+    }
+  }, "Ya está cargado ", duplicados.length > 1 ? "con ese DNI o SAC" : "", ":"), duplicados.map(p => /*#__PURE__*/React.createElement("div", {
+    key: p.id,
+    style: {
+      display: "flex",
+      alignItems: "center",
+      gap: 10,
+      fontSize: 12.5,
+      color: "var(--text)",
+      padding: "3px 0",
+      flexWrap: "wrap"
+    }
+  }, /*#__PURE__*/React.createElement("span", {
+    style: {
+      flex: 1,
+      minWidth: 200
+    }
+  }, /*#__PURE__*/React.createElement("b", null, p.nombre), " — SAC ", p.sac || "—", " — ", estadoTxt(p)), /*#__PURE__*/React.createElement(Btn, {
+    small: true,
+    variant: "ghost",
+    onClick: () => abrirExistente(p)
+  }, "Abrir esa ficha"))), /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 11,
+      color: "var(--muted)",
+      marginTop: 5
+    }
+  }, "Si es la misma persona, abrí su ficha (y si egresó, usá Reactivar). Si es otra persona de la misma causa, podés guardar igual.")), /*#__PURE__*/React.createElement(Row2, null, /*#__PURE__*/React.createElement(Input, {
     label: "Juzgado / Fiscalía",
     value: form.juzgado,
     onChange: v => f("juzgado", v)
@@ -14389,7 +14481,7 @@ function EscritorioDashboard({
 // APP_VERSION sube en cada tanda. BACKEND_MINIMO sube SOLO cuando la tanda
 // cambia el GAS: es la versión de Apps Script más vieja con la que esta app
 // funciona. Así, una tanda que no toca el backend no obliga a pegarlo de nuevo.
-const APP_VERSION = "diciembre5";
+const APP_VERSION = "diciembre8";
 const BACKEND_MINIMO = "2026-12-diciembre5";
 
 // "2026-12-diciembre3" -> [2026, 12, 3]. Compara por año, mes y número final,
@@ -14867,6 +14959,31 @@ function InformeGeneral({
 
   // ── Imputados ──
   const presos = presosActivos(data.presos).sort(porNombre("nombre"));
+  // DICIEMBRE6 — En el informe los privados de libertad van primero
+  const esDomic = p => (p.badges || []).includes("s_domicil");
+  const bloquesPresos = [{
+    titulo: "Privados de libertad",
+    lista: presos.filter(p => estadoLibertad(p) === "privado").sort((a, b) => esDomic(a) - esDomic(b) || String(a.nombre || "").localeCompare(String(b.nombre || "")))
+  }, {
+    titulo: "En libertad",
+    lista: presos.filter(p => estadoLibertad(p) === "libre")
+  }, {
+    titulo: "Sin clasificar",
+    lista: presos.filter(p => estadoLibertad(p) === "sin")
+  }];
+  const cuentaRadic = lista => ["fiscalia", "camara", "sin"].map(r => lista.filter(p => radicacion(p) === r).length);
+  // Dependencia concreta para la tabla: "FI·2", "CP·1"... o el campo Repartición
+  const DEP_IDS = ["fi1", "fi2", "fi3", "fi4", "fi5", "narc", "fi_gen", "cp1", "cp2", "cp3", "cp_gen", "toj", "jcorr", "ejec", "ej_gen"];
+  const dependenciaTxt = p => {
+    const labs = (p.badges || []).filter(x => DEP_IDS.includes(x)).map(x => (FISCALIA_BADGES.concat(REPARTICION_BADGES).find(b => b.id === x) || {}).label).filter(Boolean).map(l => l.replace(/^#/, ""));
+    return labs.length ? labs.join(", ") : p.reparticion || "—";
+  };
+  const radicTxt = lista => {
+    const [f, c, s0] = cuentaRadic(lista);
+    return f + " en fiscalía · " + c + " en cámara" + (s0 ? " · " + s0 + " sin dato" : "");
+  };
+  // Defensa particular: salen de los activos pero pueden volver
+  const particulares = (data.presos || []).filter(p => p.egreso === "particular" && !p.archivado).sort((a, b) => String(a.nombre || "").localeCompare(String(b.nombre || "")));
   const est = contarEstados(data.presos);
   const presosAnio = (data.presos || []).filter(p => enAnio(p.ingreso)).length;
   const libertadTxt = p => {
@@ -14912,12 +15029,16 @@ function InformeGeneral({
   });
 
   // ── Estilos de impresión ──
+  // DICIEMBRE6 — Paleta para láser blanco y negro: el azul y los grises claros
+  // salían lavados. Todo en negro pleno; el "gris" es casi negro y las líneas
+  // son lo bastante oscuras para no desaparecer. Sin fondos: en láser se
+  // imprimen como puntillado.
   const C = {
-    tinta: "#111",
-    gris: "#555",
-    linea: "#ccc",
-    fondo: "#f3f3f3",
-    acento: "#1a2744"
+    tinta: "#000",
+    gris: "#222",
+    linea: "#555",
+    fondo: "#fff",
+    acento: "#000"
   };
   const th = {
     textAlign: "left",
@@ -14984,7 +15105,7 @@ function InformeGeneral({
     sub
   }) => /*#__PURE__*/React.createElement("div", {
     style: {
-      border: "1px solid " + C.linea,
+      border: "1.5px solid " + C.tinta,
       borderRadius: 6,
       padding: "8px 10px",
       breakInside: "avoid"
@@ -15025,6 +15146,7 @@ function InformeGeneral({
           #${IG_ID} { position: static !important; overflow: visible !important; background: #fff !important; }
           #${IG_ID} .ig-barra { display: none !important; }
           #${IG_ID} .ig-hoja { box-shadow: none !important; margin: 0 !important; padding: 0 !important; max-width: none !important; }
+          #${IG_ID} .ig-hoja, #${IG_ID} .ig-hoja * { color: #000 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
           @page { size: A4; margin: 14mm; }
         }
       `), /*#__PURE__*/React.createElement("div", {
@@ -15150,6 +15272,14 @@ function InformeGeneral({
     valor: presos.length,
     sub: est.privado + " privados de libertad · " + est.libre + " en libertad" + (est.sin ? " · " + est.sin + " sin clasificar" : "") + " · " + presosAnio + " ingresados en " + anio
   }), /*#__PURE__*/React.createElement(Cifra, {
+    label: "Fiscalía · Cámara",
+    valor: cuentaRadic(presos)[0] + " · " + cuentaRadic(presos)[1],
+    sub: "Imputados activos por radicación" + (cuentaRadic(presos)[2] ? " (" + cuentaRadic(presos)[2] + " sin dato)" : "") + ". Privados de libertad: " + radicTxt(bloquesPresos[0].lista)
+  }), /*#__PURE__*/React.createElement(Cifra, {
+    label: "Defensa particular",
+    valor: particulares.length,
+    sub: "Designaron abogado particular. No cuentan como activos; pueden volver."
+  }), /*#__PURE__*/React.createElement(Cifra, {
     label: "Patrocinios",
     valor: pats.length,
     sub: nomEsc("1") + ": " + patsEsc("1").length + " · " + nomEsc("2") + ": " + patsEsc("2").length + " · " + patsAnio + " ingresados en " + anio
@@ -15176,10 +15306,57 @@ function InformeGeneral({
     }
   }, "Los ingresos del año incluyen casos preexistentes incorporados durante la carga inicial del sistema."), /*#__PURE__*/React.createElement("h2", {
     style: h2
-  }, "Imputados activos (", presos.length, ")"), /*#__PURE__*/React.createElement(Tabla, {
-    cols: ["Nombre", "SAC", "Delito", "Situación"],
-    vacio: "Sin imputados activos.",
-    filas: presos.map(p => [p.nombre, p.sac || "—", p.delito || "—", libertadTxt(p)])
+  }, "Imputados activos (", presos.length, ")"), presos.length === 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      ...nota,
+      fontStyle: "italic"
+    }
+  }, "Sin imputados activos."), bloquesPresos.filter(b => b.lista.length).map(b => /*#__PURE__*/React.createElement("div", {
+    key: b.titulo
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 13,
+      fontWeight: 700,
+      color: C.tinta,
+      margin: "14px 0 0",
+      breakAfter: "avoid"
+    }
+  }, b.titulo, " (", b.lista.length, ") ", /*#__PURE__*/React.createElement("span", {
+    style: {
+      fontWeight: 400,
+      fontSize: 11.5
+    }
+  }, "— ", radicTxt(b.lista))), ["fiscalia", "camara", "sin"].map(r => {
+    const sub = b.lista.filter(p => radicacion(p) === r);
+    if (!sub.length) return null;
+    return /*#__PURE__*/React.createElement("div", {
+      key: r
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontSize: 11.5,
+        fontWeight: 700,
+        color: C.tinta,
+        margin: "8px 0 2px 8px",
+        breakAfter: "avoid"
+      }
+    }, RADIC_LABEL[r], " (", sub.length, ")"), /*#__PURE__*/React.createElement(Tabla, {
+      cols: ["Nombre", "SAC", "Delito", "Dependencia", "Situación"],
+      vacio: "",
+      filas: sub.map(p => [p.nombre, p.sac || "—", p.delito || "—", dependenciaTxt(p), libertadTxt(p)])
+    }));
+  }))), /*#__PURE__*/React.createElement("p", {
+    style: {
+      ...nota,
+      fontStyle: "italic"
+    }
+  }, "Radicación según hashtags de dependencia, de etapa y el campo Repartición. Si hay señales de las dos, cuenta como cámara."), /*#__PURE__*/React.createElement("h2", {
+    style: h2
+  }, "Designaron defensor particular (", particulares.length, ")"), /*#__PURE__*/React.createElement("p", {
+    style: nota
+  }, "No cuentan entre los activos. Pueden volver a la Defensoría."), /*#__PURE__*/React.createElement(Tabla, {
+    cols: ["Nombre", "SAC", "Abogado particular", "Desde"],
+    vacio: "Nadie designó defensor particular.",
+    filas: particulares.map(p => [p.nombre, p.sac || "—", p.abogadoParticular || "—", p.fechaEgreso ? fd(p.fechaEgreso) : "—"])
   }), ["1", "2"].map(n => /*#__PURE__*/React.createElement("div", {
     key: "p" + n
   }, /*#__PURE__*/React.createElement("h2", {
@@ -15232,8 +15409,9 @@ function InformeGeneral({
     style: {
       fontSize: 11.5,
       fontWeight: 700,
-      background: C.fondo,
-      padding: "4px 8px",
+      color: C.tinta,
+      padding: "6px 8px 3px",
+      borderBottom: "1.5px solid " + C.tinta,
       textTransform: "capitalize"
     }
   }, diaNombreLargo(d)), grupos[d].map((ev, i) => /*#__PURE__*/React.createElement("div", {
